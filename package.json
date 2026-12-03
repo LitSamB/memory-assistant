@@ -13,6 +13,14 @@
     "agent-memory",
     "preset"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LitSamB/memory-assistant.git"
+  },
+  "homepage": "https://github.com/LitSamB/memory-assistant#readme",
+  "bugs": {
+    "url": "https://github.com/LitSamB/memory-assistant/issues"
+  },
   "dependencies": {},
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1-rc.1"
