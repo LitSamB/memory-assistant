@@ -45,6 +45,14 @@ function errorText(error) {
   return text.slice(0, 1000)
 }
 
+/**
+ * 末次确认的墙钟时刻（ISO 8601）。清醒期只记录到「第几期」，同一期内多次写入
+ * 无法区分先后，L0 只能退化成 id 字母序；这里落一个毫秒级时间戳给排序用。
+ */
+function confirmedStamp() {
+  return new Date().toISOString()
+}
+
 function isConflict(error) {
   return isRecord(error) && (
     error.code === 'FS_STALE_VERSION'
@@ -108,13 +116,18 @@ export class MemoryStore extends Service {
   _options() {
     const source = this.config
     const options = { ...DEFAULT_RECALL_OPTIONS }
-    for (const key of ['maxIndexLines', 'maxIndexBytes', 'maxHits', 'maxActions', 'maxInjectChars', 'protectedAge', 'expireAge']) {
+    for (const key of ['maxIndexLines', 'maxIndexBytes', 'maxCoreLines', 'maxLongLines', 'maxCacheLines', 'maxHits', 'maxActions', 'maxInjectChars', 'protectedAge', 'expireAge']) {
       if (typeof source[key] === 'number' && Number.isFinite(source[key]) && source[key] >= 0) {
         options[key] = Math.floor(source[key])
       }
     }
     options.maxIndexLines = numericOption(options.maxIndexLines, 60, { maximum: 60 })
     options.maxIndexBytes = numericOption(options.maxIndexBytes, 8192, { minimum: 1, maximum: 8192 })
+    // L0 的分区配额：core 只增不减，不封顶就会把整页吃满；cache 自身有衰减退场，
+    // long 目前只有期志一条。没配到的区仍受字节上限兜底。
+    options.maxCoreLines = numericOption(options.maxCoreLines, 4, { maximum: 200 })
+    options.maxLongLines = numericOption(options.maxLongLines, 1, { maximum: 200 })
+    options.maxCacheLines = numericOption(options.maxCacheLines, 12, { maximum: 200 })
     options.protectedAge = numericOption(options.protectedAge, 1)
     options.expireAge = numericOption(options.expireAge, 5)
     // 期志（long-term/period-log）的硬窗口：正文里最多允许几段「第 N 期」。
@@ -385,19 +398,44 @@ export class MemoryStore extends Service {
     return jsonText({ schema: 1, indexRevision: catalog.indexRevision, entries: catalog.entries })
   }
 
+  /**
+   * L0 是「有配额的跨区概览」，不是全量索引：每个区只列前几条，其余压成一行
+   * 指针指向该区的 index.md（那里才是全量）。配额按区固定，core 只增不减也
+   * 挤不掉别的区；字节/行数上限仍作为兜底。
+   */
   _renderL0(catalog, currentWake) {
     const options = { ...this._options(), currentWake }
-    const candidates = catalog.entries.filter(entry => activeEntry(entry) && entry.l0 !== false)
-    const selected = selectL0Entries(candidates, options)
+    const quotas = {
+      core: options.maxCoreLines,
+      long: options.maxLongLines,
+      cache: options.maxCacheLines,
+    }
     const lines = []
     let bytes = 0
-    for (const entry of selected) {
-      if (lines.length >= options.maxIndexLines) break
-      const line = `${oneLine(entry.trigger)} | ${oneLine(entry.summary)} | ${entry.path}\n`
+    const push = line => {
+      if (lines.length >= options.maxIndexLines) return false
       const size = Buffer.byteLength(line)
-      if (bytes + size > options.maxIndexBytes) break
+      if (bytes + size > options.maxIndexBytes) return false
       lines.push(line)
       bytes += size
+      return true
+    }
+
+    const active = catalog.entries.filter(entry => activeEntry(entry) && entry.l0 !== false)
+    push('# 记忆索引（有界概览：每区前几条，全量见各区 index.md；每回合召回走 catalog）\n')
+    for (const zone of ['core', 'long', 'cache']) {
+      const candidates = active.filter(entry => entry.zone === zone)
+      if (candidates.length === 0) continue
+      const dir = ZONE_DIRS[zone]
+      if (!push(`## ${dir} · ${candidates.length} 条 · 全量见 ${dir}/index.md\n`)) break
+      const selected = selectL0Entries(candidates, { ...options, maxIndexLines: quotas[zone] ?? 0 })
+      let shown = 0
+      for (const entry of selected) {
+        if (!push(`${oneLine(entry.trigger)} | ${oneLine(entry.summary)} | ${entry.path}\n`)) break
+        shown += 1
+      }
+      const rest = candidates.length - shown
+      if (rest > 0) push(`… 其余 ${rest} 条见 ${dir}/index.md\n`)
     }
     return lines.join('')
   }
@@ -701,6 +739,7 @@ export class MemoryStore extends Service {
         basePriority: args.basePriority ?? existing?.basePriority ?? 0.5,
         createdWake: existing?.createdWake ?? currentWake,
         lastConfirmedWake: currentWake,
+        confirmedAt: confirmedStamp(),
         presentCount: existing?.presentCount ?? 0,
         openCount: existing?.openCount ?? 0,
         revision: (existing?.revision ?? 0) + 1,
@@ -766,9 +805,10 @@ export class MemoryStore extends Service {
   }
 
   /**
-   * 把条目从 long 迁到 cache（唯一允许的跨 zone 迁移）。
-   * 正文原样搬过去、只重写头部 metadata；id、createdWake、呈现/打开计数都保留，
-   * 旧正文在提交成功后删除。迁移后条目按 cache 的衰减规则自然退场。
+   * 把条目降级到 cache（long → cache、core → cache）。
+   * 正文原样搬过去、只重写头部 metadata；id、createdWake、呈现/打开计数和
+   * core 的 evidence 都保留，旧正文在提交成功后删除。迁移后条目按 cache 的
+   * 衰减规则自然退场——所以「降级」等于给它一个有限寿命，不是永久迁出。
    */
   async moveEntry(agent, args = {}) {
     const id = typeof args.id === 'string' ? args.id.trim() : ''
@@ -784,8 +824,10 @@ export class MemoryStore extends Service {
         throw new MemoryStoreError(`条目 ${id} 已退场（${existing.status}），不能迁移`, 'MEMORY_BAD_ARGUMENT')
       }
       if (existing.zone === zone) throw new MemoryStoreError(`条目 ${id} 已经在 ${zone}`, 'MEMORY_BAD_ARGUMENT')
-      if (!(existing.zone === 'long' && zone === 'cache')) {
-        throw new MemoryStoreError('跨 zone 只支持 long → cache 的迁移', 'MEMORY_BAD_ARGUMENT')
+      // 只允许「降级到 cache」：long 是到期叙事、core 是写错区的条目，两者都可以
+      // 落到 cache 按衰减退场；反方向（cache → core/long）和 core ↔ long 都不允许。
+      if (zone !== 'cache' || (existing.zone !== 'long' && existing.zone !== 'core')) {
+        throw new MemoryStoreError('跨 zone 只支持 long → cache、core → cache 的迁移', 'MEMORY_BAD_ARGUMENT')
       }
       const body = await this._snapshot(agent, existing.path)
       if (body.content === undefined) {
@@ -797,6 +839,7 @@ export class MemoryStore extends Service {
         zone,
         path,
         lastConfirmedWake: currentWake,
+        confirmedAt: confirmedStamp(),
         revision: (existing.revision ?? 0) + 1,
         status: 'active',
       }
@@ -843,6 +886,7 @@ export class MemoryStore extends Service {
       const next = {
         ...previous,
         lastConfirmedWake: currentWake,
+        confirmedAt: confirmedStamp(),
         revision: (previous.revision ?? 0) + 1,
         status: 'active',
       }

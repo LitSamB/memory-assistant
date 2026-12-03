@@ -203,12 +203,39 @@ test('moveEntry：long → cache 保留 id 与计数，旧正文删除、两侧�
   assert.ok((await env.read('recall/L0.md')).includes('cache/move-me.md'))
 })
 
-test('moveEntry 只允许 long → cache；反向、相邻 zone 与同 zone 都拒绝', async t => {
+test('moveEntry：core → cache 降级保留正文与 evidence，core 计数下降', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, args('core', 'wrong-zone'))
+  const before = (await env.catalog()).entries.find(item => item.id === 'wrong-zone')
+  assert.equal(before.zone, 'core')
+  assert.ok(before.evidence.includes('用户明确说明'))
+  assert.ok((await env.read('core/index.md')).includes('wrong-zone'))
+
+  const moved = await env.store.moveEntry(env.agent, { id: 'wrong-zone', zone: 'cache' })
+  assert.equal(moved.from, 'core')
+  assert.equal(moved.to, 'cache')
+  assert.equal(moved.path, 'cache/wrong-zone.md')
+
+  const entry = (await env.catalog()).entries.find(item => item.id === 'wrong-zone')
+  assert.equal(entry.zone, 'cache')
+  assert.equal(entry.evidence, '用户明确说明')
+  assert.equal(await env.exists('core/wrong-zone.md'), false)
+  const body = await env.read('cache/wrong-zone.md')
+  assert.ok(body.includes('core body'))
+  assert.ok(body.includes('"zone": "cache"'))
+  assert.ok(!(await env.read('core/index.md')).includes('wrong-zone'))
+  assert.ok((await env.read('cache/index.md')).includes('cache/wrong-zone.md'))
+  assert.ok((await env.read('recall/L0.md')).includes('cache/wrong-zone.md'))
+})
+
+test('moveEntry 只允许降级到 cache；cache → core/long、core → long 与同 zone 都拒绝', async t => {
   const env = await fixture(t)
   await env.store.writeEntry(env.agent, args('cache', 'stay'))
+  await env.store.writeEntry(env.agent, args('core', 'core-stay'))
   await assert.rejects(env.store.moveEntry(env.agent, { id: 'stay', zone: 'long' }), { code: 'MEMORY_BAD_ARGUMENT' })
   await assert.rejects(env.store.moveEntry(env.agent, { id: 'stay', zone: 'core' }), { code: 'MEMORY_BAD_ARGUMENT' })
   await assert.rejects(env.store.moveEntry(env.agent, { id: 'stay', zone: 'cache' }), { code: 'MEMORY_BAD_ARGUMENT' })
+  await assert.rejects(env.store.moveEntry(env.agent, { id: 'core-stay', zone: 'long' }), { code: 'MEMORY_BAD_ARGUMENT' })
   await assert.rejects(env.store.writeEntry(env.agent, { ...args('long', 'stay') }), { code: 'MEMORY_BAD_ARGUMENT' })
 })
 
@@ -511,7 +538,69 @@ test('L0 序列化同时遵守 maxIndexLines 与 UTF-8 maxIndexBytes', async t =
   const l0 = await env.read('recall/L0.md')
   assert.ok(Buffer.byteLength(l0) <= 160)
   assert.ok(l0.trim().split('\n').length <= 60)
-  for (const line of l0.trim().split('\n')) assert.equal(line.split('|').length, 3)
+  // 分区标题与指针行不含 ' | '；条目行必须恰好三段。
+  for (const line of l0.trim().split('\n').filter(line => line.includes(' | '))) {
+    assert.equal(line.split('|').length, 3)
+  }
+})
+
+test('L0 每区按配额截断并给指针行，core 段优先列常被命中的条目', async t => {
+  const env = await fixture(t, { maxCoreLines: 2, maxCacheLines: 1, maxLongLines: 1 })
+  for (const id of ['core-quiet', 'core-loud', 'core-other']) {
+    await env.store.writeEntry(env.agent, args('core', id))
+  }
+  await env.store.writeEntry(env.agent, args('cache', 'cache-a'))
+  await env.store.writeEntry(env.agent, args('cache', 'cache-b'))
+  // core-loud 连续三轮被扫描命中，presentCount 最高，应排在 core 段第一位。
+  for (let index = 0; index < 3; index += 1) {
+    await env.store.markInjected(env.agent, `scan-${index}`, ['core-loud'])
+  }
+  await env.store.writeEntry(env.agent, args('long', 'long-entry'))
+
+  const l0 = await env.read('recall/L0.md')
+  const sections = l0.split(/^## /m).filter(Boolean)
+  const core = sections.find(section => section.startsWith('core ·'))
+  const cache = sections.find(section => section.startsWith('cache ·'))
+  assert.ok(core !== undefined && cache !== undefined)
+
+  const coreLines = core.trim().split('\n').slice(1).filter(line => line.includes(' | '))
+  assert.equal(coreLines.length, 2)
+  assert.ok(coreLines[0].includes('core/core-loud.md'))
+  assert.match(core, /… 其余 1 条见 core\/index\.md/)
+
+  const cacheLines = cache.trim().split('\n').slice(1).filter(line => line.includes(' | '))
+  assert.equal(cacheLines.length, 1)
+  assert.match(cache, /… 其余 1 条见 cache\/index\.md/)
+  assert.match(cache, /## cache · 2 条 · 全量见 cache\/index\.md|^cache · 2 条 · 全量见 cache\/index\.md/)
+})
+
+test('写入与 confirm 落 confirmedAt：同一期内后确认的条目排在 L0 前面', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-03T10:00:00.000Z') })
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, args('cache', 'alpha-entry'))
+  t.mock.timers.tick(60_000)
+  await env.store.writeEntry(env.agent, args('cache', 'zulu-entry'))
+  t.mock.timers.tick(60_000)
+  await env.store.writeEntry(env.agent, args('long', 'long-entry'))
+
+  const entries = (await env.catalog()).entries
+  const byId = new Map(entries.map(entry => [entry.id, entry]))
+  assert.equal(byId.get('alpha-entry').confirmedAt, '2026-12-03T10:00:00.000Z')
+  assert.equal(byId.get('zulu-entry').confirmedAt, '2026-12-03T10:01:00.000Z')
+  assert.ok(Date.parse(byId.get('zulu-entry').confirmedAt) > Date.parse(byId.get('alpha-entry').confirmedAt))
+
+  // 同一期（wake 1）内写入：字母序靠后的 zulu 因为确认更晚，应排在 L0 里更靠前。
+  const l0 = await env.read('recall/L0.md')
+  assert.ok(l0.indexOf('cache/zulu-entry.md') >= 0 && l0.indexOf('cache/alpha-entry.md') >= 0)
+  assert.ok(l0.indexOf('cache/zulu-entry.md') < l0.indexOf('cache/alpha-entry.md'))
+
+  // confirm 刷新确认时刻，排序随之翻转。
+  t.mock.timers.tick(60_000)
+  await env.store.confirmEntry(env.agent, 'alpha-entry')
+  const confirmed = (await env.catalog()).entries.find(entry => entry.id === 'alpha-entry')
+  assert.equal(confirmed.confirmedAt, '2026-12-03T10:03:00.000Z')
+  const after = await env.read('recall/L0.md')
+  assert.ok(after.indexOf('cache/alpha-entry.md') < after.indexOf('cache/zulu-entry.md'))
 })
 
 test('中途写失败抛出明确错误并逆序回滚，绝不假成功或留下半提交', async t => {

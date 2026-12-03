@@ -107,6 +107,18 @@ function lastConfirmedWake(entry) {
   return finiteNumber(entry.lastConfirmedWake, createdWake)
 }
 
+/**
+ * 末次确认的墙钟时刻（毫秒）。清醒期只是粗粒度：同一期内多次写入的条目
+ * `lastConfirmedWake` 相同，没有这个字段就只能按 id 字母序决定谁进 L0。
+ * 旧条目没有该字段时返回 0，排序自然回落到 id。
+ */
+function confirmedAtMs(entry) {
+  const raw = entry?.confirmedAt
+  if (typeof raw !== 'string' || raw === '') return 0
+  const parsed = Date.parse(raw)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
 function retentionWindow(options) {
   let protectedAge = optionNumber(options, 'protectedAge', DEFAULT_RECALL_OPTIONS.protectedAge)
   let expireAge = optionNumber(options, 'expireAge', DEFAULT_RECALL_OPTIONS.expireAge)
@@ -239,6 +251,11 @@ function prepareEntry(entry, currentWake, options = DEFAULT_RECALL_OPTIONS, supe
     id: stringField(entry.id),
     zone: entry.zone,
     lastConfirmedWake: lastConfirmedWake(entry),
+    confirmedAtMs: confirmedAtMs(entry),
+    // core 里「最常被扫描命中」的约束优先露头：presentCount 是唯一现成的使用信号，
+    // 它不随清醒期衰减，正好对 core 这种只增不减的区有意义。其它区不看它——
+    // cache 的新鲜度由衰减档负责，long 只有期志一条。
+    usage: entry.zone === 'core' ? finiteNumber(entry.presentCount, 0) : 0,
     effectivePriority,
     ...(supersededBy === undefined ? {} : { supersededBy }),
   }
@@ -629,8 +646,12 @@ export function selectL0Entries(entries, options = DEFAULT_RECALL_OPTIONS) {
 
   selected.sort((left, right) =>
     ZONE_RANK[right.zone] - ZONE_RANK[left.zone]
+    || right.usage - left.usage
     || right.effectivePriority - left.effectivePriority
     || right.lastConfirmedWake - left.lastConfirmedWake
+    // 同一期内多次写入的条目 wake 相同，末次确认时刻才是真正的「最近」；
+    // 旧条目没有时间戳（0）时落到 id，保持确定性。
+    || right.confirmedAtMs - left.confirmedAtMs
     || compareText(left.id, right.id))
 
   const maximum = optionInteger(options, 'maxIndexLines', DEFAULT_RECALL_OPTIONS.maxIndexLines)

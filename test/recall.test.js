@@ -507,6 +507,39 @@ test('selectL0Entries 按 zone、有效优先级、最近 wake、id 排序并限
   assert.equal(decayed[0].effectivePriority, 0.75)
 })
 
+test('selectL0Entries 同 wake 内按末次确认时刻排，无时间戳的回落 id', () => {
+  const entries = [
+    makeEntry({ id: 'alpha-old', zone: 'cache', lastConfirmedWake: 2, confirmedAt: '2026-12-03T08:00:00.000Z' }),
+    makeEntry({ id: 'zulu-new', zone: 'cache', lastConfirmedWake: 2, confirmedAt: '2026-12-03T22:26:00.000Z' }),
+    makeEntry({ id: 'legacy-b', zone: 'cache', lastConfirmedWake: 2 }),
+    makeEntry({ id: 'legacy-a', zone: 'cache', lastConfirmedWake: 2, confirmedAt: 'not-a-date' }),
+  ]
+  const selected = selectL0Entries(entries, { currentWake: 3 })
+  assert.deepEqual(selected.map((entry) => entry.id), ['zulu-new', 'alpha-old', 'legacy-a', 'legacy-b'])
+  // 不同 wake 时仍以 wake 为准：上一期确认过的优先于本期没确认但时间戳更晚的旧条目。
+  const mixed = selectL0Entries([
+    makeEntry({ id: 'same-wake-late', zone: 'cache', lastConfirmedWake: 2, confirmedAt: '2026-12-03T22:00:00.000Z' }),
+    makeEntry({ id: 'next-wake', zone: 'cache', lastConfirmedWake: 3, confirmedAt: '2026-12-03T21:00:00.000Z' }),
+  ], { currentWake: 3 })
+  assert.deepEqual(mixed.map((entry) => entry.id), ['next-wake', 'same-wake-late'])
+})
+
+test('selectL0Entries 只在 core 内按呈现次数优先，cache 仍按新鲜度', () => {
+  const core = selectL0Entries([
+    makeEntry({ id: 'core-quiet', zone: 'core', presentCount: 0 }),
+    makeEntry({ id: 'core-loud', zone: 'core', presentCount: 9 }),
+    makeEntry({ id: 'core-mid', zone: 'core', presentCount: 3 }),
+  ], { currentWake: 3 })
+  assert.deepEqual(core.map((entry) => entry.id), ['core-loud', 'core-mid', 'core-quiet'])
+
+  // cache 不看 presentCount：衰减档与末次确认仍然决定顺序。
+  const cache = selectL0Entries([
+    makeEntry({ id: 'cache-old-used', zone: 'cache', presentCount: 20, lastConfirmedWake: 1 }),
+    makeEntry({ id: 'cache-fresh', zone: 'cache', presentCount: 0, lastConfirmedWake: 3 }),
+  ], { currentWake: 3 })
+  assert.deepEqual(cache.map((entry) => entry.id), ['cache-fresh', 'cache-old-used'])
+})
+
 test('supersedes：被取代条目沉底并标注取代者，maxHits 下让位', () => {
   const entries = [
     makeEntry({ id: 'old', zone: 'core', aliases: ['租约'] }),

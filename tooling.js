@@ -111,13 +111,13 @@ export function createMemoryWriteTool(ctx, isEligible, hooks = {}) {
   }
   return {
     name: 'memory_write',
-    description: 'Write or update a managed long-term, cache, or core memory with a reuse trigger and source, or explicitly confirm reuse of an existing memory. action=move migrates an entry to another zone (only long → cache is allowed), letting it decay with cache lifetime. The body holds only the entry text: the store prepends the title and summary and appends the source, and strips duplicated copies. period-log accepts at most 3 「第 N 期」 sections. The plugin validates the entry and synchronizes all indexes. Use zone=core only for an explicit durable user preference or an independently verified stable fact. Do not use this tool for routine chat or to report memory operations.',
+    description: 'Write or update a managed long-term, cache, or core memory with a reuse trigger and source, or explicitly confirm reuse of an existing memory. action=move demotes an entry into cache (only long → cache and core → cache are allowed), letting it decay with cache lifetime — a demoted entry is gone after about five wakes unless reconfirmed. The body holds only the entry text: the store prepends the title and summary and appends the source, and strips duplicated copies. period-log accepts at most 3 「第 N 期」 sections. The plugin validates the entry and synchronizes all indexes. Use zone=core only for an explicit durable user preference or an independently verified stable fact. Do not use this tool for routine chat or to report memory operations.',
     parameters: {
       type: 'object',
       properties: {
         action: {
           type: 'string', enum: ['write', 'confirm', 'move'],
-          description: 'write creates/updates an entry; confirm records explicit reuse without changing its content; move relocates an entry to another zone (only long → cache). Omit for write.',
+          description: 'write creates/updates an entry; confirm records explicit reuse without changing its content; move demotes an entry into cache (only long → cache and core → cache). Omit for write.',
         },
         zone: { type: 'string', enum: ['cache', 'core', 'long'], description: 'Memory lifecycle and write-policy zone.' },
         id: { type: 'string', description: 'Stable safe slug for a new entry, or an existing id for update/confirm. Non-empty; new ids are validated as safe slugs by the store.' },
