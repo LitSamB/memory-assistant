@@ -1,0 +1,196 @@
+/** Memory Assistant 的工具入口与受管路径守卫；不调用任何 LLM。 */
+
+import { isAbsolute, relative, resolve } from 'node:path'
+
+const MANAGED_DIRS = new Set(['cache', 'core', 'long-term', 'recall'])
+const PATCH_PATH = /^\*\*\* (?:Add File|Update File|Delete File|Move to):\s*(.+?)\s*$/gim
+
+function isRecord(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** 将文件工具输入规范化到当前会话工作区内的绝对路径。 */
+export function canonicalToolPath(ctx, agent, input) {
+  if (typeof input !== 'string' || input.trim() === '') return ''
+  let cwd = agent?.session?.header?.cwd
+  try {
+    cwd = ctx.workingDirectory?.get(agent?.session) ?? cwd
+  } catch {
+    // 回退到创建时 cwd；守卫宁可报错也不猜测新目录。
+  }
+  if (typeof cwd !== 'string' || cwd === '') return ''
+  try {
+    return resolve(cwd, input.trim())
+  } catch {
+    return ''
+  }
+}
+
+/** 若路径指向受管记忆文件，返回中文原因；否则 undefined。 */
+export function managedWriteDenial(ctx, agent, input) {
+  const target = canonicalToolPath(ctx, agent, input)
+  if (target === '') return undefined
+  let cwd
+  try {
+    cwd = ctx.workingDirectory?.get(agent?.session) ?? agent?.session?.header?.cwd
+  } catch {
+    cwd = agent?.session?.header?.cwd
+  }
+  if (typeof cwd !== 'string' || cwd === '') return undefined
+  const foldCase = value => process.platform === 'win32' ? value.toLowerCase() : value
+  const root = foldCase(resolve(cwd, 'my-memories'))
+  const rel = relative(root, foldCase(target)).replaceAll('\\', '/')
+  if (rel === '' || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return undefined
+  const first = foldCase(rel.split('/')[0])
+  if (!MANAGED_DIRS.has(first)) return undefined
+  return `受管记忆 ${first}/ 不能由通用文件工具直接修改；请使用 memory_write，由插件校验并同步索引。`
+}
+
+/** 为 write/edit/apply_patch 安装单调拒绝守卫；其它调用原样放行。 */
+export function installManagedWriteGuard(ctx, isEligible) {
+  return ctx.tools.guard((execution) => {
+    const agent = execution.agent
+    if (!isEligible(agent)) return undefined
+    const args = isRecord(execution.arguments) ? execution.arguments : {}
+    if (execution.name === 'write' || execution.name === 'edit') {
+      return managedWriteDenial(ctx, agent, args.file_path)
+    }
+    if (execution.name !== 'apply_patch') return undefined
+    const input = typeof args.input === 'string' ? args.input : ''
+    for (const match of input.matchAll(PATCH_PATH)) {
+      const denial = managedWriteDenial(ctx, agent, match[1])
+      if (denial !== undefined) return denial
+    }
+    return undefined
+  })
+}
+
+/**
+ * 仅 Memory Assistant 会话可见的主动交接请求工具。
+ *
+ * 零参数、零副作用：调用只登记一次请求，由 guard 在下一个模型步注入一次性整理指令；
+ * 编号仍然只在「写完记忆 + 最终纯文本消息带 [[MEMORY-HANDOFF]] + 仍是租约 owner」
+ * 三者同时成立时才由 keeper.archive 推进。
+ */
+export function createHandoffTool(isEligible, hooks = {}) {
+  return {
+    name: 'memory_handoff',
+    description: 'Request one memory handoff for this session when the work truly reaches a stopping point. The plugin then injects a one-time instruction to finalize short-term/long-term memory; the wake number advances only after you write those memories and end a reply whose final line is [[MEMORY-HANDOFF]]. Calling this tool alone changes nothing. At most once per session, and only the lease owner may call it.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          status: { type: 'string' },
+          wake: { type: 'integer' },
+          message: { type: 'string' },
+        },
+        required: ['status', 'wake', 'message'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    async execute(_args, exec) {
+      const agent = exec.agent
+      if (!isEligible(agent)) throw new Error('memory_handoff 仅在 Memory Assistant 顶层会话中可用')
+      const result = await hooks.onRequest?.(agent)
+      if (!isRecord(result)) throw new Error('memory_handoff 请求未被受理')
+      return result
+    },
+  }
+}
+
+/** 仅 Memory Assistant 会话可见的受控写入/确认工具。 */
+export function createMemoryWriteTool(ctx, isEligible, hooks = {}) {
+  const notify = (agent, payload) => {
+    try {
+      hooks.onWrite?.(agent, payload)
+    } catch {
+      // 账本钩子失败不影响写入成功；它只影响本轮读数。
+    }
+  }
+  return {
+    name: 'memory_write',
+    description: 'Write or update a managed long-term, cache, or core memory with a reuse trigger and source, or explicitly confirm reuse of an existing memory. action=move migrates an entry to another zone (only long → cache is allowed), letting it decay with cache lifetime. The body holds only the entry text: the store prepends the title and summary and appends the source, and strips duplicated copies. period-log accepts at most 3 「第 N 期」 sections. The plugin validates the entry and synchronizes all indexes. Use zone=core only for an explicit durable user preference or an independently verified stable fact. Do not use this tool for routine chat or to report memory operations.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string', enum: ['write', 'confirm', 'move'],
+          description: 'write creates/updates an entry; confirm records explicit reuse without changing its content; move relocates an entry to another zone (only long → cache). Omit for write.',
+        },
+        zone: { type: 'string', enum: ['cache', 'core', 'long'], description: 'Memory lifecycle and write-policy zone.' },
+        id: { type: 'string', description: 'Stable safe slug for a new entry, or an existing id for update/confirm. Non-empty; new ids are validated as safe slugs by the store.' },
+        trigger: { type: 'string', description: 'Concrete future situation and terms that should recall this entry. Required for write; non-empty, at most 200 characters.' },
+        summary: { type: 'string', description: 'One bounded summary, at most 200 characters. Required for write.' },
+        body: { type: 'string', description: 'Natural-language full memory, without raw logs. Required for write; non-empty, at most 20000 characters.' },
+        source: { type: 'string', description: 'Observable origin, such as session id, turn range, or verified file. Required for write; non-empty, at most 2000 characters.' },
+        aliases: { type: 'array', items: { type: 'string' }, description: 'Optional exact terms and aliases used by the offline matcher. At most 24 non-empty strings of 200 characters each.' },
+        basePriority: { type: 'number', description: 'Optional initial cache priority from 0 to 1; defaults to 0.5. The store enforces the range.' },
+        supersedes: { type: 'array', items: { type: 'string' }, description: 'Optional ids this entry replaces (core corrections). Superseded entries keep their file untouched but sink to the bottom of recall.' },
+        evidenceType: { type: 'string', enum: ['user-explicit', 'verified-stable-fact'], description: 'Required for core: explicit user preference or verified stable fact.' },
+        evidence: { type: 'string', description: 'Required for core: concrete user statement or reproducible verification evidence; non-empty, at most 10000 characters.' },
+      },
+      oneOf: [
+        {
+          properties: { action: { enum: ['write'] } },
+          required: ['zone', 'id', 'trigger', 'summary', 'body', 'source'],
+        },
+        {
+          properties: { action: { enum: ['confirm'] } },
+          required: ['action', 'id'],
+        },
+        {
+          properties: { action: { enum: ['move'] } },
+          required: ['action', 'id', 'zone'],
+        },
+      ],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['write', 'confirm', 'move'] },
+          id: { type: 'string' },
+          path: { type: 'string' },
+          zone: { type: 'string', enum: ['cache', 'core', 'long'] },
+          from: { type: 'string', enum: ['cache', 'core', 'long'] },
+          to: { type: 'string', enum: ['cache', 'core', 'long'] },
+          revision: { type: 'integer', description: 'Positive entry revision enforced by the store.' },
+          currentWake: { type: 'integer', description: 'Current positive wake number enforced by the store.' },
+        },
+        required: ['action', 'id', 'revision', 'currentWake'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{ type: 'text', text: value.action === 'confirm'
+        ? `已确认记忆复用：${value.id}（当前清醒期 ${value.currentWake}）。`
+        : value.action === 'move'
+          ? `已迁移受管记忆：${value.id}（${value.from ?? '?'} → ${value.to ?? value.zone ?? '?'}，${value.path ?? ''}）。`
+          : `已写入受管记忆：${value.id}（${value.zone}，${value.path}）。` }],
+    },
+    async execute(args, exec) {
+      const agent = exec.agent
+      if (!isEligible(agent)) throw new Error('memory_write 仅在 Memory Assistant 顶层会话中可用')
+      if (args.action !== undefined && args.action !== 'write' && args.action !== 'confirm' && args.action !== 'move') {
+        throw new Error('memory_write action 仅支持 write、confirm 或 move（省略时视为 write）')
+      }
+      if (args.action === 'confirm') {
+        const result = await ctx.memoryStore.confirmEntry(agent, args.id)
+        if (result.found === false || !Number.isInteger(result.revision)) {
+          throw new Error(`记忆条目不存在或已删除：${String(args.id)}`)
+        }
+        notify(agent, { action: 'confirm', id: args.id })
+        return { action: 'confirm', ...result }
+      }
+      if (args.action === 'move') {
+        const result = await ctx.memoryStore.moveEntry(agent, { id: args.id, zone: args.zone })
+        notify(agent, { action: 'move', id: args.id, zone: args.zone })
+        return { action: 'move', ...result }
+      }
+      const result = await ctx.memoryStore.writeEntry(agent, args)
+      notify(agent, { action: 'write', id: result.id, zone: args.zone })
+      return { action: 'write', ...result }
+    },
+  }
+}

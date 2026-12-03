@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Memory Assistant（记忆型预设）",
+    "description": "为 Memory Assistant 预设提供按工作区隔离的被动 short-term/long-term 与主动 cache/core 记忆。每个真实用户回合执行一次离线术语扫描，候选可静默忽略；long/cache/core 通过 memory_write 受管写入，索引、trace 和 cache 清醒期衰减由代码维护。接近压缩点时引导整理归档，并通过租约降低并发风险。可选 dsh-handoff-session 衔接到新会话；插件不能保证强制停止当前会话。"
+  }
+}

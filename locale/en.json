@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Memory Assistant",
+    "description": "Adds workspace-isolated passive short/long-term and active cache/core memory to the Memory Assistant preset. Each genuine user turn gets one offline term scan whose optional candidates may be ignored. Managed memory_write updates, deterministic indexes/traces, and wake-based cache retention keep maintenance off the model. Near compaction it guides archiving with lease protection; dsh-handoff-session is optional and the session is never force-stopped."
+  }
+}

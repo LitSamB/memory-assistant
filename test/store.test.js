@@ -1,0 +1,599 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import MemoryStore, { MemoryStore as NamedMemoryStore } from '../store.js'
+
+const ROOT = 'my-memories'
+
+class MemoryFs {
+  constructor(cwd) {
+    this.cwd = cwd
+    this.files = new Map()
+    this.clock = 0
+    this.failWrites = []
+    this.afterWrite = undefined
+  }
+
+  key(target) {
+    return resolve(typeof target === 'string' ? target : target.displayPath)
+  }
+
+  async resolve(absolute) {
+    return { displayPath: resolve(absolute) }
+  }
+
+  async stat(target) {
+    const file = this.files.get(this.key(target))
+    return file === undefined ? undefined : { version: file.version }
+  }
+
+  async readText(target) {
+    const file = this.files.get(this.key(target))
+    if (file === undefined) throw Object.assign(new Error('not found'), { code: 'FS_NOT_FOUND' })
+    return file.content
+  }
+
+  async writeText(target, content, expected) {
+    const key = this.key(target)
+    const failure = this.failWrites.find(item => key.includes(item.includes))
+    if (failure) {
+      if (failure.once) this.failWrites.splice(this.failWrites.indexOf(failure), 1)
+      throw Object.assign(new Error(`injected write failure: ${key}`), { code: 'FS_INJECTED' })
+    }
+    const before = this.files.get(key)
+    if (expected?.kind === 'createIfAbsent' && before !== undefined) {
+      throw Object.assign(new Error('already exists'), { code: 'FS_ALREADY_EXISTS' })
+    }
+    if (expected?.kind === 'replaceIfVersion'
+      && (before === undefined || before.version !== expected.version)) {
+      throw Object.assign(new Error('stale version'), { code: 'FS_STALE_VERSION' })
+    }
+    const version = `v${++this.clock}`
+    this.files.set(key, { content, version })
+    if (this.afterWrite) await this.afterWrite({ key, content, version })
+    return { version }
+  }
+
+  async deleteFile(target, expected) {
+    const key = this.key(target)
+    const before = this.files.get(key)
+    if (before === undefined) throw Object.assign(new Error('not found'), { code: 'FS_NOT_FOUND' })
+    const version = expected?.version ?? expected?.version?.version
+    if (expected?.kind === 'replaceIfVersion') {
+      throw Object.assign(new Error('unsupported expected shape'), { code: 'FS_STALE_VERSION' })
+    }
+    if (version !== undefined && before.version !== version) {
+      throw Object.assign(new Error('stale version'), { code: 'FS_STALE_VERSION' })
+    }
+    this.files.delete(key)
+  }
+
+  async listDir() {
+    return []
+  }
+
+  seed(cwd, relative, content) {
+    const target = join(cwd, ROOT, ...relative.split('/'))
+    const version = `v${++this.clock}`
+    this.files.set(resolve(target), { content, version })
+  }
+}
+
+async function fixture(t, config = {}) {
+  const cwd = await mkdtemp(join(tmpdir(), 'memory-store-test-'))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const fs = new MemoryFs(cwd)
+  const state = { wake: 1, lease: { owner: 'agent-1' } }
+  const agent = { id: 'agent-1', session: { id: 'agent-1', cwd } }
+  const ctx = {
+    fs,
+    workingDirectory: { get: session => session.cwd },
+    memoryKeeper: { readState: async () => ({ ...state }) },
+    reflect: { provide() {} },
+    get() { return undefined },
+    logger: { warn() {} },
+  }
+  const store = new MemoryStore(ctx, config)
+  const target = relative => ({ displayPath: resolve(join(cwd, ROOT, ...relative.split('/'))) })
+  const read = relative => fs.readText(target(relative))
+  const seed = (relative, content) => fs.seed(cwd, relative, content)
+  const catalog = async () => JSON.parse(await read('recall/catalog.json'))
+  const exists = async relative => (await fs.stat(target(relative))) !== undefined
+  const traces = async (path = 'trace/memory-scan.jsonl') => (await read(path))
+    .trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+  return { cwd, fs, state, agent, ctx, store, read, seed, catalog, exists, traces, target }
+}
+
+function args(zone, id = `${zone}-entry`) {
+  return {
+    id,
+    zone,
+    trigger: `${zone} trigger`,
+    summary: `${zone} summary`,
+    body: `${zone} body`,
+    source: 'node:test',
+    aliases: [`${zone} 别名`],
+    ...(zone === 'core' ? { evidenceType: 'user-explicit', evidence: '用户明确说明' } : {}),
+  }
+}
+
+test('导出 MemoryStore/default，静态 inject 与服务名正确', async t => {
+  const env = await fixture(t)
+  assert.equal(MemoryStore, NamedMemoryStore)
+  assert.deepEqual(MemoryStore.inject, ['fs', 'workingDirectory', 'memoryKeeper'])
+  assert.equal(env.store.name, 'memoryStore')
+})
+
+test('缺 trigger 与 core 缺 evidence/evidenceType 均在写文件前拒绝', async t => {
+  const { store, agent, fs } = await fixture(t)
+  await assert.rejects(store.writeEntry(agent, { ...args('cache'), trigger: '' }), { code: 'MEMORY_BAD_ARGUMENT' })
+  await assert.rejects(store.writeEntry(agent, { ...args('core'), evidence: '' }), { code: 'MEMORY_BAD_ARGUMENT' })
+  await assert.rejects(store.writeEntry(agent, { ...args('core'), evidenceType: 'guess' }), { code: 'MEMORY_BAD_ARGUMENT' })
+  // aliases 为空等于写了一条永远不会被扫描命中的死记忆，写入前就拒绝。
+  await assert.rejects(store.writeEntry(agent, { ...args('cache'), aliases: [] }), { code: 'MEMORY_BAD_ARGUMENT' })
+  await assert.rejects(store.writeEntry(agent, { ...args('core'), aliases: [] }), { code: 'MEMORY_BAD_ARGUMENT' })
+  assert.equal(fs.files.size, 0)
+})
+
+test('cache/core/long 合法写入自动生成正文、catalog、L0 与各 zone index', async t => {
+  const env = await fixture(t)
+  for (const zone of ['cache', 'core', 'long']) {
+    const result = await env.store.writeEntry(env.agent, args(zone))
+    assert.equal(result.zone, zone)
+    assert.equal(result.revision, 1)
+    assert.equal(result.currentWake, 1)
+    const dir = zone === 'long' ? 'long-term' : zone
+    assert.equal(result.path, `${dir}/${zone}-entry.md`)
+    const body = await env.read(result.path)
+    assert.ok(body.includes('<!-- memory-entry'))
+    assert.ok(body.includes(`${zone} body`))
+    assert.ok(body.includes('来源：node:test'))
+    const zoneIndex = await env.read(`${dir}/index.md`)
+    assert.ok(zoneIndex.includes(`${zone} trigger | ${zone} summary | ${result.path}`))
+  }
+  const catalog = await env.catalog()
+  assert.equal(catalog.entries.length, 3)
+  assert.ok(catalog.entries.every(entry => entry.createdWake === 1 && entry.lastConfirmedWake === 1))
+  assert.ok(catalog.entries.every(entry => entry.presentCount === 0 && entry.openCount === 0))
+  const l0 = await env.read('recall/L0.md')
+  assert.ok(l0.includes('cache/cache-entry.md'))
+  assert.ok(l0.includes('core/core-entry.md'))
+  assert.ok(l0.includes('long-term/long-entry.md'))
+})
+
+test('已有 id 更新保留 created/present/open，刷新 lastConfirmedWake 并 revision+1', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, args('cache', 'stable-id'))
+  await env.store.markInjected(env.agent, 'scan-1', ['stable-id'])
+  await env.store.markOpened(env.agent, 'stable-id')
+  env.state.wake = 4
+  const result = await env.store.writeEntry(env.agent, { ...args('cache', 'stable-id'), body: 'updated body' })
+  assert.equal(result.revision, 2)
+  const entry = (await env.catalog()).entries.find(item => item.id === 'stable-id')
+  assert.equal(entry.createdWake, 1)
+  assert.equal(entry.presentCount, 1)
+  assert.equal(entry.openCount, 1)
+  assert.equal(entry.lastConfirmedWake, 4)
+  assert.equal(entry.lastOpenedWake, 1)
+})
+
+test('moveEntry：long → cache 保留 id 与计数，旧正文删除、两侧索引与 L0 同步', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, args('long', 'move-me'))
+  await env.store.markInjected(env.agent, 'scan-1', ['move-me'])
+  assert.ok(await env.exists('long-term/move-me.md'))
+  const moved = await env.store.moveEntry(env.agent, { id: 'move-me', zone: 'cache' })
+  assert.equal(moved.from, 'long')
+  assert.equal(moved.to, 'cache')
+  assert.equal(moved.path, 'cache/move-me.md')
+  assert.equal(moved.revision, 2)
+  const entry = (await env.catalog()).entries.find(item => item.id === 'move-me')
+  assert.equal(entry.zone, 'cache')
+  assert.equal(entry.path, 'cache/move-me.md')
+  assert.equal(entry.createdWake, 1)
+  assert.equal(entry.presentCount, 1)
+  assert.equal(await env.exists('long-term/move-me.md'), false)
+  const body = await env.read('cache/move-me.md')
+  assert.ok(body.includes('long body'))
+  assert.ok(body.includes('"zone": "cache"'))
+  assert.ok((await env.read('cache/index.md')).includes('cache/move-me.md'))
+  assert.ok(!(await env.read('long-term/index.md')).includes('move-me'))
+  assert.ok((await env.read('recall/L0.md')).includes('cache/move-me.md'))
+})
+
+test('moveEntry 只允许 long → cache；反向、相邻 zone 与同 zone 都拒绝', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, args('cache', 'stay'))
+  await assert.rejects(env.store.moveEntry(env.agent, { id: 'stay', zone: 'long' }), { code: 'MEMORY_BAD_ARGUMENT' })
+  await assert.rejects(env.store.moveEntry(env.agent, { id: 'stay', zone: 'core' }), { code: 'MEMORY_BAD_ARGUMENT' })
+  await assert.rejects(env.store.moveEntry(env.agent, { id: 'stay', zone: 'cache' }), { code: 'MEMORY_BAD_ARGUMENT' })
+  await assert.rejects(env.store.writeEntry(env.agent, { ...args('long', 'stay') }), { code: 'MEMORY_BAD_ARGUMENT' })
+})
+
+test('body 里重复写的标题、摘要与来源在落盘时被去掉', async t => {
+  const env = await fixture(t)
+  const body = '# long trigger\n\nlong summary\n\n正文第一段。\n\n---\n\n来源：自己抄的'
+  await env.store.writeEntry(env.agent, { ...args('long', 'dup-body'), body })
+  const text = await env.read('long-term/dup-body.md')
+  const lines = text.split('\n')
+  assert.equal(lines.filter(line => line.trim() === '# long trigger').length, 1)
+  assert.equal(lines.filter(line => line.trim() === 'long summary').length, 1)
+  assert.equal(lines.filter(line => line.startsWith('来源：')).length, 1)
+  assert.ok(text.includes('正文第一段。'))
+})
+
+test('期志正文最多 3 段「第 N 期」，多一段就拒绝写入', async t => {
+  const env = await fixture(t)
+  const three = '第 1 期：a\n\n第 2 期：b\n\n第 3 期：c'
+  await env.store.writeEntry(env.agent, { ...args('long', 'period-log'), body: three })
+  await assert.rejects(
+    env.store.writeEntry(env.agent, { ...args('long', 'period-log'), body: `${three}\n\n第 4 期：d` }),
+    { code: 'MEMORY_BAD_ARGUMENT' },
+  )
+})
+
+test('confirm 刷新 wake/revision；markOpened 只增加打开计数且不确认', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, args('long', 'confirm-me'))
+  env.state.wake = 3
+  assert.deepEqual(await env.store.confirmEntry(env.agent, 'confirm-me'), {
+    id: 'confirm-me', currentWake: 3, revision: 2,
+  })
+  env.state.wake = 4
+  await env.store.markOpened(env.agent, 'confirm-me')
+  const entry = (await env.catalog()).entries[0]
+  assert.equal(entry.lastConfirmedWake, 3)
+  assert.equal(entry.lastOpenedWake, 4)
+  assert.equal(entry.openCount, 1)
+  assert.equal(entry.revision, 2)
+  const traces = await env.traces()
+  assert.equal(traces.at(-1).type, 'l2-open')
+  assert.equal(traces.at(-1).scanId, null)
+})
+
+test('legacy 新旧索引自动重建 catalog，原正文和索引完全不改', async t => {
+  const env = await fixture(t)
+  env.seed('long-term/index.md', '# long\nProjectX | 使用 pnpm | long-term/project.md\n')
+  env.seed('long-term/project.md', '# 项目约定\n正文原样。\n')
+  env.seed('core/index.md', '# core\n- `core/theme.md` — 用户偏好深色主题\n')
+  env.seed('core/theme.md', '# 深色主题\n核心正文原样。\n')
+  const before = [...env.fs.files.entries()].map(([key, value]) => [key, value.content])
+  const result = await env.store.scan(env.agent, { input: 'ProjectX', turn: 1, messageId: 'm-1' })
+  assert.equal(result.status, 'ok')
+  assert.ok(result.hits.some(hit => hit.id === 'project' && hit.path === 'long-term/project.md'))
+  const catalog = await env.catalog()
+  const theme = catalog.entries.find(entry => entry.path === 'core/theme.md')
+  assert.equal(theme.legacy, true)
+  assert.equal(theme.trigger, '深色主题')
+  assert.equal(theme.summary, '用户偏好深色主题')
+  const after = [...env.fs.files.entries()].filter(([key]) => !key.endsWith('catalog.json') && !key.endsWith('memory-scan.jsonl'))
+  assert.deepEqual(after.map(([key, value]) => [key, value.content]), before)
+})
+
+test('scan 零命中、open actions、格式错误均如实返回，trace 不含完整用户输入', async t => {
+  const env = await fixture(t)
+  env.seed('short-term.md', '## 待验证动作\n- [open] act-1 | 运行测试 | 全部通过 | test/store.test.js\n')
+  const secret = 'complete raw user sentence that must not be copied wholesale'
+  const ok = await env.store.scan(env.agent, { input: secret, turn: 2, messageId: 'msg-2', includeAllActions: true })
+  assert.equal(ok.status, 'ok')
+  assert.deepEqual(ok.hits, [])
+  assert.deepEqual(ok.actions.map(action => action.id), ['act-1'])
+  const traceText = await env.read('trace/memory-scan.jsonl')
+  assert.ok(!traceText.includes(secret))
+  const traces = await env.traces()
+  assert.equal(traces[0].type, 'memory-scan')
+  assert.equal(traces[0].sessionId, 'agent-1')
+  assert.deepEqual(traces[0].actionIds, ['act-1'])
+  assert.equal(traces[0].turn, 2)
+
+  env.seed('recall/catalog.json', '{broken json')
+  const bad = await env.store.scan(env.agent, { input: secret, turn: 3, messageId: 'msg-3' })
+  assert.equal(bad.status, 'error')
+  assert.deepEqual(bad.hits, [])
+  assert.ok(bad.error)
+  const all = await env.traces()
+  assert.equal(all.at(-1).status, 'error')
+  assert.ok(!all.at(-1).error.includes(secret))
+})
+
+test('scan.message 使用 store 的 maxActions/maxInjectChars 配置', async t => {
+  const env = await fixture(t, { maxActions: 1, maxInjectChars: 120 })
+  await env.store.writeEntry(env.agent, args('cache', 'budget-entry'))
+  env.seed('short-term.md', [
+    '## 待验证动作',
+    '- [open] act-1 | 第一项 | 完成 | test/store.test.js',
+    '- [open] act-2 | 第二项 | 完成 | test/store.test.js',
+  ].join('\n'))
+  const scan = await env.store.scan(env.agent, {
+    input: 'cache trigger', turn: 1, messageId: 'budget-message', includeAllActions: true,
+  })
+  assert.equal(scan.status, 'ok')
+  assert.equal(scan.hits.length, 1)
+  assert.equal(scan.actions.length, 1)
+  assert.equal(typeof scan.message, 'string')
+  assert.ok(scan.message.length <= 120, `actual length: ${scan.message.length}`)
+  assert.match(scan.message, /^memory-scan: status=ok hits=1 actions=1/)
+  const traces = await env.traces()
+  assert.equal(traces[0].indexRevision, scan.indexRevision)
+  assert.equal(traces[0].hits[0].zone, 'cache')
+  assert.equal(traces[0].candidates[0].zone, 'cache')
+})
+
+test('cache 在 age 0..4 保留、age 5 墓碑后删除；core 同 age 不删除', async t => {
+  for (let age = 0; age <= 5; age += 1) {
+    await t.test(`age=${age}`, async t => {
+      const env = await fixture(t)
+      await env.store.writeEntry(env.agent, args('cache', 'cache-age'))
+      await env.store.writeEntry(env.agent, args('core', 'core-safe'))
+      env.state.wake = 1 + age
+      const result = await env.store.maintain(env.agent)
+      assert.equal(result.status, 'ok')
+      assert.equal(await env.exists('cache/cache-age.md'), age < 5)
+      assert.equal(await env.exists('core/core-safe.md'), true)
+      const catalog = await env.catalog()
+      assert.equal(catalog.entries.find(entry => entry.id === 'cache-age').status, age === 5 ? 'deleted' : 'active')
+      assert.equal(catalog.entries.find(entry => entry.id === 'core-safe').status, 'active')
+      if (age === 5) {
+        const tombstones = await env.traces('graveyard/cache-tombstones.jsonl')
+        const tombstone = tombstones.find(item => item.id === 'cache-age')
+        assert.equal(tombstone.deletedWake, 6)
+        assert.equal(tombstone.reason, 'cache-expired')
+        assert.match(tombstone.bodyHash, /^[a-f0-9]{64}$/)
+        assert.ok(!(await env.read('recall/L0.md')).includes('cache-age'))
+      }
+    })
+  }
+})
+
+test('维护删除后 catalog 为 deleted，confirm 不能复活悬空条目', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, args('cache', 'deleted-cache'))
+  env.state.wake = 6
+  const maintained = await env.store.maintain(env.agent)
+  assert.equal(maintained.status, 'ok')
+  assert.deepEqual(maintained.deleted, ['deleted-cache'])
+  assert.equal((await env.catalog()).entries[0].status, 'deleted')
+  const confirmation = await env.store.confirmEntry(env.agent, 'deleted-cache')
+  assert.equal(confirmation.found, false)
+  const scan = await env.store.scan(env.agent, { input: 'cache trigger', turn: 1, messageId: 'deleted-cache-scan' })
+  assert.deepEqual(scan.hits, [])
+
+  await env.store.writeEntry(env.agent, args('long', 'missing-long'))
+  env.fs.files.delete(env.target('long-term/missing-long.md').displayPath)
+  await assert.rejects(env.store.confirmEntry(env.agent, 'missing-long'), { code: 'MEMORY_ENTRY_MISSING' })
+})
+
+test('自定义周期同时作用于 scan 筛选与 maintain 删除边界', async t => {
+  const env = await fixture(t, { protectedAge: 2, expireAge: 6 })
+  await env.store.writeEntry(env.agent, args('cache', 'custom-cycle'))
+
+  // 默认周期在 age=5 已到期；自定义周期仍应扫描命中且维护不删除。
+  env.state.wake = 6
+  const scan = await env.store.scan(env.agent, {
+    input: 'cache trigger', turn: 1, messageId: 'custom-cycle-message',
+  })
+  assert.equal(scan.status, 'ok')
+  assert.deepEqual(scan.hits.map(hit => hit.id), ['custom-cycle'])
+  assert.equal(scan.hits[0].effectivePriority, 0.125)
+  const retained = await env.store.maintain(env.agent)
+  assert.equal(retained.status, 'ok')
+  assert.deepEqual(retained.deleted, [])
+  assert.equal(await env.exists('cache/custom-cycle.md'), true)
+  assert.equal((await env.catalog()).entries[0].status, 'active')
+
+  env.state.wake = 7
+  const expired = await env.store.maintain(env.agent)
+  assert.equal(expired.status, 'ok')
+  assert.deepEqual(expired.deleted, ['custom-cycle'])
+  assert.equal(await env.exists('cache/custom-cycle.md'), false)
+  const after = await env.store.scan(env.agent, {
+    input: 'cache trigger', turn: 2, messageId: 'custom-cycle-expired',
+  })
+  assert.deepEqual(after.hits, [])
+})
+
+test('tombstone 写入失败时正文绝不删除，catalog 已退出主动索引且可重试', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, args('cache', 'doomed-cache'))
+  env.state.wake = 6
+  env.fs.failWrites.push({ includes: 'cache-tombstones.jsonl' })
+  const failed = await env.store.maintain(env.agent)
+  assert.equal(failed.status, 'error')
+  assert.equal(failed.retained[0].id, 'doomed-cache')
+  assert.equal(await env.exists('cache/doomed-cache.md'), true)
+  assert.equal((await env.catalog()).entries[0].status, 'expired')
+  assert.ok(!(await env.read('recall/L0.md')).includes('doomed-cache'))
+  env.fs.failWrites.length = 0
+  const retried = await env.store.maintain(env.agent)
+  assert.equal(retried.status, 'ok')
+  assert.equal(await env.exists('cache/doomed-cache.md'), false)
+})
+
+test('正文删除后 deleted-state 提交失败，重启维护凭 tombstone 恢复 catalog', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, args('cache', 'doomed'))
+  env.state.wake = 6
+  env.fs.afterWrite = ({ key, content }) => {
+    if (key !== env.target('recall/catalog.json').displayPath || !content.includes('"status": "expired"')) return
+    env.fs.afterWrite = undefined
+    // 第一次 expired 提交已经成功；只让删除正文后的 deleted 提交失败。
+    env.fs.failWrites.push({ includes: join('recall', 'catalog.json'), once: true })
+  }
+  await assert.rejects(env.store.maintain(env.agent), { code: 'MEMORY_STORE_WRITE_FAILED' })
+  assert.equal(await env.exists('cache/doomed.md'), false)
+  assert.equal((await env.catalog()).entries[0].status, 'expired')
+  assert.equal((await env.traces('graveyard/cache-tombstones.jsonl')).length, 1)
+
+  // 新实例模拟进程重启：只能凭持久 tombstone 恢复，不能永久 missing。
+  const restarted = new MemoryStore(env.ctx)
+  const recovered = await restarted.maintain(env.agent)
+  assert.equal(recovered.status, 'ok')
+  assert.deepEqual(recovered.recovered, ['doomed'])
+  assert.deepEqual(recovered.missing, [])
+  assert.equal((await env.catalog()).entries[0].status, 'deleted')
+  const again = await restarted.maintain(env.agent)
+  assert.equal(again.status, 'ok')
+  assert.deepEqual(again.missing, [])
+})
+
+test('expired 正文意外缺失且无匹配 tombstone 时保持错误，不静默恢复', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, args('cache', 'missing-without-proof'))
+  env.state.wake = 6
+  env.fs.afterWrite = ({ key, content }) => {
+    if (key !== env.target('recall/catalog.json').displayPath || !content.includes('"status": "expired"')) return
+    env.fs.afterWrite = undefined
+    env.fs.files.delete(env.target('cache/missing-without-proof.md').displayPath)
+  }
+  const first = await env.store.maintain(env.agent)
+  assert.equal(first.status, 'error')
+  assert.deepEqual(first.missing, ['missing-without-proof'])
+  assert.deepEqual(first.recovered, [])
+  assert.equal(await env.exists('graveyard/cache-tombstones.jsonl'), false)
+  const second = await env.store.maintain(env.agent)
+  assert.equal(second.status, 'error')
+  assert.deepEqual(second.missing, ['missing-without-proof'])
+  assert.equal((await env.catalog()).entries[0].status, 'expired')
+})
+
+test('路径逃逸、非法 id、非法 zone 均拒绝且不产生文件', async t => {
+  const env = await fixture(t)
+  for (const id of ['../escape', '/absolute', 'a/b', '..', 'bad id', 'a\\b']) {
+    await assert.rejects(env.store.writeEntry(env.agent, args('cache', id)), { code: 'MEMORY_BAD_ARGUMENT' })
+  }
+  await assert.rejects(env.store.writeEntry(env.agent, { ...args('cache'), zone: 'other' }), { code: 'MEMORY_BAD_ARGUMENT' })
+  assert.equal(env.fs.files.size, 0)
+})
+
+test('source/evidence/aliases 超长均在写入前拒绝', async t => {
+  const env = await fixture(t)
+  await assert.rejects(env.store.writeEntry(env.agent, {
+    ...args('cache'), source: 'x'.repeat(2001),
+  }), { code: 'MEMORY_BAD_ARGUMENT' })
+  await assert.rejects(env.store.writeEntry(env.agent, {
+    ...args('core'), evidence: 'x'.repeat(10001),
+  }), { code: 'MEMORY_BAD_ARGUMENT' })
+  await assert.rejects(env.store.writeEntry(env.agent, {
+    ...args('cache'), aliases: Array.from({ length: 25 }, (_, index) => `alias-${index}`),
+  }), { code: 'MEMORY_BAD_ARGUMENT' })
+  await assert.rejects(env.store.writeEntry(env.agent, {
+    ...args('cache'), aliases: Array.from({ length: 21 }, (_, index) => `${index}-${'x'.repeat(189)}`),
+  }), { code: 'MEMORY_BAD_ARGUMENT' })
+  assert.equal(env.fs.files.size, 0)
+})
+
+test('trace 超过阈值后保留完整尾部 JSONL，所有行均可解析', async t => {
+  const env = await fixture(t, { traceMaxBytes: 900, traceRetainBytes: 450 })
+  for (let index = 0; index < 30; index += 1) {
+    await env.store.markCited(env.agent, [`entry-${index}`, `padding-${'x'.repeat(20)}`])
+  }
+  const text = await env.read('trace/memory-scan.jsonl')
+  assert.ok(Buffer.byteLength(text) <= 900)
+  const lines = text.trim().split('\n')
+  assert.ok(lines.length > 1)
+  for (const line of lines) {
+    const record = JSON.parse(line)
+    assert.equal(record.type, 'cited')
+  }
+})
+
+test('L0 序列化同时遵守 maxIndexLines 与 UTF-8 maxIndexBytes', async t => {
+  const env = await fixture(t, { maxIndexLines: 60, maxIndexBytes: 160 })
+  for (let index = 0; index < 5; index += 1) {
+    await env.store.writeEntry(env.agent, {
+      ...args('long', `long-${index}`),
+      trigger: `触发-${index}`,
+      summary: `总结-${'汉'.repeat(20)}`,
+    })
+  }
+  const l0 = await env.read('recall/L0.md')
+  assert.ok(Buffer.byteLength(l0) <= 160)
+  assert.ok(l0.trim().split('\n').length <= 60)
+  for (const line of l0.trim().split('\n')) assert.equal(line.split('|').length, 3)
+})
+
+test('中途写失败抛出明确错误并逆序回滚，绝不假成功或留下半提交', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, args('cache', 'before-failure'))
+  const before = new Map([...env.fs.files].map(([key, value]) => [key, value.content]))
+  env.fs.failWrites.push({ includes: join('recall', 'L0.md'), once: true })
+  await assert.rejects(env.store.writeEntry(env.agent, args('long', 'half-commit')), error => {
+    assert.equal(error.code, 'MEMORY_STORE_WRITE_FAILED')
+    assert.match(error.message, /回滚/)
+    return true
+  })
+  const after = new Map([...env.fs.files].map(([key, value]) => [key, value.content]))
+  assert.deepEqual(after, before)
+  assert.equal(await env.exists('long-term/half-commit.md'), false)
+  assert.equal((await env.catalog()).entries.some(entry => entry.id === 'half-commit'), false)
+})
+
+test('回滚检测到并发修改时保留外部新正文，不用旧内容覆盖', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, args('cache', 'stable'))
+  env.fs.failWrites.push({ includes: join('recall', 'L0.md'), once: true })
+  env.fs.afterWrite = ({ key, content }) => {
+    if (key !== env.target('cache/stable.md').displayPath || !content.includes('updated body')) return
+    env.fs.afterWrite = undefined
+    env.seed('cache/stable.md', 'EXTERNAL-CONCURRENT-WRITE')
+  }
+  await assert.rejects(
+    env.store.writeEntry(env.agent, { ...args('cache', 'stable'), body: 'updated body' }),
+    error => error.code === 'MEMORY_STORE_WRITE_FAILED'
+      && error.rollbackErrors.some(message => message.includes('并发修改')),
+  )
+  assert.equal(await env.read('cache/stable.md'), 'EXTERNAL-CONCURRENT-WRITE')
+})
+
+test('回滚检测到并发删除时不重新创建正文', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, args('cache', 'deleted-externally'))
+  env.fs.failWrites.push({ includes: join('recall', 'L0.md'), once: true })
+  env.fs.afterWrite = ({ key, content }) => {
+    if (key !== env.target('cache/deleted-externally.md').displayPath || !content.includes('updated body')) return
+    env.fs.afterWrite = undefined
+    env.fs.files.delete(env.target('cache/deleted-externally.md').displayPath)
+  }
+  await assert.rejects(
+    env.store.writeEntry(env.agent, { ...args('cache', 'deleted-externally'), body: 'updated body' }),
+    error => error.code === 'MEMORY_STORE_WRITE_FAILED'
+      && error.rollbackErrors.some(message => message.includes('外部删除')),
+  )
+  assert.equal(await env.exists('cache/deleted-externally.md'), false)
+})
+
+test('新建文件在回滚前被并发更新时不被删除', async t => {
+  const env = await fixture(t)
+  env.fs.failWrites.push({ includes: join('recall', 'L0.md'), once: true })
+  env.fs.afterWrite = ({ key, content }) => {
+    if (key !== env.target('cache/new-entry.md').displayPath || !content.includes('cache body')) return
+    env.fs.afterWrite = undefined
+    env.seed('cache/new-entry.md', 'EXTERNAL-NEW-CONTENT')
+  }
+  await assert.rejects(
+    env.store.writeEntry(env.agent, args('cache', 'new-entry')),
+    error => error.code === 'MEMORY_STORE_WRITE_FAILED'
+      && error.rollbackErrors.some(message => message.includes('并发修改')),
+  )
+  assert.equal(await env.read('cache/new-entry.md'), 'EXTERNAL-NEW-CONTENT')
+})
+
+test('markCited 只写明确引用 trace；markInjected 记录 unknown 且不刷新确认 wake', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, args('cache', 'observed'))
+  env.state.wake = 3
+  await env.store.markCited(env.agent, ['observed'])
+  await env.store.markInjected(env.agent, 'scan-observed', ['observed'], ['act-observed'])
+  const entry = (await env.catalog()).entries[0]
+  assert.equal(entry.lastConfirmedWake, 1)
+  assert.equal(entry.presentCount, 1)
+  const traces = await env.traces()
+  assert.equal(traces.at(-2).type, 'cited')
+  assert.deepEqual(traces.at(-2).ids, ['observed'])
+  assert.equal(traces.at(-1).type, 'injected')
+  assert.equal(traces.at(-1).scanId, 'scan-observed')
+  assert.deepEqual(traces.at(-1).presentedActionIds, ['act-observed'])
+  assert.equal(traces.at(-1).adoption, 'unknown')
+})

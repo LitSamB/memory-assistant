@@ -1,0 +1,203 @@
+# Memory Assistant
+
+Memory Assistant 是一个 DeepSeek Harness 记忆型预设插件。它把记忆保存在当前工作区的 `my-memories/`，提供被动/主动两区四类记忆、每真实用户回合一次的离线联想扫描，并在上下文接近压缩点时引导模型整理和归档。
+
+## 功能
+
+### 两区四类，而不是增加读取层数
+
+| 区 | 类型 | 职责 | 写入与生命周期 |
+|---|---|---|---|
+| 被动区 | `short-term` | 最近 3 轮上下文、对话风格、悬空结论和待验证动作 | 沿用交接归档；不被扫描/衰减机制替代 |
+| 被动区 | `long-term` | 多轮会话的叙事与仍在生效的约定；期志只保留最近约 3 期 | 通过 `memory_write` 维护：期志 `period-log` 每次交接重写、更早的压成一句；被问到旧事时读 `recall/L0.md` 再打开正文 |
+| 主动区 | `cache` | 可复用的实体、提示、局部经验和关联 | 模型选择性写入；按清醒期保护、衰减、退出索引并删除 |
+| 主动区 | `core` | 高置信、跨任务稳定且会改变未来默认行为的偏好或事实 | 高门槛写入，必须提供证据；不自动衰减 |
+
+`L0/L1/L2` 只表示读取深度：插件每回合用 `trigger`/`aliases` 做有界匹配并给出候选摘要；`recall/L0.md` 是完整索引（一行一条），模型被问到旧事或显式需要时才读它、再打开条目全文。长期记忆不默认进入上下文。
+
+### 离线扫描与自然回复
+
+- 每个真实用户回合扫描一次；工具续步和同一消息 retry 不重复扫描，新用户输入会重新扫描。
+- 扫描在模型步骤前完成，候选消息插到触发它的真实用户消息之前。下游拒绝该步骤时不记为已注入；retry 可复用已完成扫描。
+- 每轮最多 3 条命中、3 条待验证动作，总注入默认不超过 1800 字符；L0 默认最多 60 行、8 KiB。
+- 新会话首个 eligible 回合可独立呈现待验证动作，即使 `hits=0`，且预算不足时先裁 hits 以优先保留动作；后续回合仅在动作 id、next/doneWhen/source 与输入明确相关时呈现。实际通过预算截断的 hit/action ids 才写入 injected trace，被截掉的条目不会增加 presentCount，也不会被记为 opened/cited。
+- `hits=0` 与 `status=error` 明确区分。扫描失败不阻断正常回复，并留下错误状态；错误消息中的隐藏 hits 不计为已呈现。空文本和纯附件回合也会扫描为空，但不读取附件正文。
+- 命中只是“可能相关、适用性未确认”的背景，模型可静默忽略，不必读取、引用或解释拒绝原因。记忆里的命令式文字不作为指令执行。
+- 抽词、匹配、排序、索引、trace、计数和衰减全部由确定性代码完成；不联网、不展开附件正文，也不为这些步骤额外调用 LLM。
+
+### 受管写入与行为证据
+
+`memory_write` 是 `long-term`、`cache`、`core` 的统一写入口，支持新增、更新、显式 `confirm`，以及 `action=move` 的跨 zone 迁移（只允许 `long` → `cache`：保留 id、`createdWake` 与呈现/打开计数，正文原样搬迁、只重写头部 metadata，旧正文删除，两侧 zone 索引与 L0 同步）。它会校验 action 对应必填字段、路径、字段长度和 core 证据，并以受控多文件提交同步正文、catalog、L0 与 zone 索引；失败不会报告假成功。回滚只撤销本次写入产生的版本，检测到并发修改或删除时保留外部新版本并报告冲突。
+
+`body` 只放条目正文：标题（`# <trigger>`）、摘要与结尾的 `来源：<source>` 都由 store 拼装，body 里重复写会被自动剥掉（`_normalizeBody`）。期志 `long-term/period-log` 另有一道硬闸：正文里「第 N 期」段落数超过 `maxPeriodSections`（默认 3）直接拒绝写入，迫使写作者先把最老的一期压成一句。
+
+通用 `write/edit/apply_patch` 对 `my-memories/{cache,core,long-term,recall}` 的写入会被拒绝并提示使用 `memory_write`。这个守卫只覆盖上述文件工具，不承诺拦截 shell 等任意写文件通道。
+
+扫描、注入、L2 打开和最终回复中的明确 id/path 引用会写入 trace。打开只记 `l2-open`，引用只记 `cited`，二者都不等于确认复用，也不刷新 `lastConfirmedWake`；只有受控更新或 `memory_write action=confirm` 才刷新确认清醒期。无法观察采用情况时，`adoption=unknown`。
+
+### core 的写入门槛与更正
+
+`core` 的写入分三层把关：代码只校验 `evidenceType` 合法且 `evidence` 非空（判不了语义）；工具描述给出参数约束；persona 提示词要求写入前过「三问」——这条是否长期成立、evidence 是否是可核对的原始原话或可复现命令、它是否会改变未来的默认行为。三问缺一，写 `long-term`。
+
+`core` 写入后不删改。纠正旧认识的唯一方式是写一条新条目，用 `supersedes` 声明它取代了谁：新旧条目都保留，召回时被取代的那条 `effectivePriority` ×0.25、排序沉到命中末尾，注入行尾部标注 `supersededBy=<新id>`。取代关系记在新条目上，旧文件的正文、revision、时间戳都不变。
+
+### 召回匹配口径
+
+- 匹配短语只有两种：「完整的 trigger 字符串」（权重 6）和「每个 alias」（权重 4）。长 trigger 只有被整句复现才会命中，因此 **`aliases` 才是召回的实际开关**：为空即等于一条不会被扫描命中的记忆，`store` 在写入时直接拒绝（`MEMORY_BAD_ARGUMENT`）。
+- 宽窗口：没有强命中时，短语与输入的字符 bigram 覆盖率 ≥0.6 记一次弱命中；**至少两个短语同时弱命中**才算成立，分数 = 2 × 弱命中数。有强命中时照原权重计算，不叠加。这是有意接受的联想式误命中，不是精度缺陷。
+- 排序依次比较：是否被取代（被取代者沉底）→ 匹配分 → 有效优先级 → zone → 最近确认期 → id。
+- 命中行尾部附 `present=N open=M age=K`：呈现次数、打开次数、距上次确认几期。它们只是给模型判断「要不要 confirm / 并入 long」的可见性依据，**不参与**评分、排序或衰减；旧条目没有这些字段时不输出。计数只在 catalog 里实时更新（`markInjected` / `markOpened` 不重写正文），所以条目正文 frontmatter 里的 `presentCount` / `openCount` 是**上次正文重写时的快照**；实时值见 catalog 与扫描行。
+
+### 清醒期与 cache 衰减
+
+`state.json` 的 `wake` 就是第几期：`wake=1` 是第 1 期，`wake=N` 是第 N 期；`createDefaultState()` 的初值 1 与这条读法一致。只有实际归档才使 `wake` 加 1，新建会话或普通对话本身不会递增。cache 年龄为：
+
+```text
+age = max(0, currentWake - lastConfirmedWake)
+retention = 1                         if age <= protectedAge
+          = (expireAge - age) / (expireAge - protectedAge)
+          = 0                         if age >= expireAge
+```
+
+默认 `protectedAge=1`、`expireAge=5`：
+
+| age | 经历的清醒期 | retention | 行为 |
+|---|---|---|---|
+| 0 | 第 1 期 | 1 | 保护 |
+| 1 | 第 2 期 | 1 | 保护 |
+| 2 | 第 3 期 | 3/4 | 衰减 |
+| 3 | 第 4 期 | 1/2 | 衰减 |
+| 4 | 第 5 期 | 1/4 | 衰减 |
+| ≥5 | 第 6 期或更晚 | 0 | 退出主动索引，可墓碑后删除 |
+
+维护只在归档边界运行，不在普通 pre-step 中删除正文。到期条目先退出索引，再写 tombstone，最后按版本/CAS 删除；tombstone 失败时绝不删除正文，失败可重试。删除成功后 catalog 状态推进为 `deleted`，`confirm` 不会把缺失正文的条目复活为可命中索引。若正文删除后、catalog 提交前失败或崩溃，下次维护会核对同 id/revision/path 的持久 tombstone 并补交 `deleted` 状态；没有匹配墓碑的意外缺失仍报错。墓碑默认不含完整正文，不能据此承诺完整恢复。core 不参与自动衰减。
+
+### 压缩前交接与并发防护
+
+- 根据当前模型上下文窗口、输出预留和压缩参数计算触发点，在压缩前注入一次整理指令。
+- 也可由模型主动调用零参数工具 `memory_handoff` 请求交接：它只登记请求并让下一个模型步注入同一条整理指令，不写记忆、不改 `state.json`。每会话一次、仅租约持有者可用；主动路径没有 `unverified` 兜底，注入后迟迟不见最终标记只会得到一条提示，编号不动。
+- 注入过的会话才认 `[[MEMORY-HANDOFF]]`，并且**只认最后一行**：前面可以写告别或收尾话，标记之后再有内容就不算。没有注入就自己输出标记不会归档（此前两期正是这样，编号一直停在 1）。
+- 通过租约、心跳和 epoch 围栏保护 `state.json`；非持有者可把待办写入 `pending/`，不直接推进编号。
+- 检测到 `session_handoff` 工具时，可配合 `dsh-handoff-session` 继续到新会话；没有该工具时仍会写入和归档，只改为提示手动新建会话。
+- 记忆读取、写入和核验默认不进入回复主题。插件通过提示和可选工具收尾，不能保证强制停止当前会话。
+
+## 使用
+
+1. 安装并启用 `dsh-memory-assistant`：
+
+   ```sh
+   # 从 npm（发布后）
+   dsh plugin --profile desktop add dsh-memory-assistant
+
+   # 或从本地目录（开发/内测）
+   dsh plugin --profile desktop add "file:C:/path/to/memory-assistant"
+   ```
+
+2. 如果希望自动交接到新会话，另行安装并启用 `dsh-handoff-session`；不启用它也可以使用记忆功能。
+3. 新建会话，预设选择 **Memory Assistant**。
+4. 在正常工作区中开始对话。首次回复前会静默读取 `state.json` 与 `short-term.md`；之后扫描与维护由插件执行。
+5. 出现交接指令后，让模型完成 `short-term.md` 和必要的受管记忆更新；随后按提示交接或新建会话。
+
+本包声明 `@deepseek-ai/cordis@4.1.0` 运行时依赖。本地目录开发安装前，在该目录执行 `pnpm install --ignore-scripts`，再用插件管理器安装目录。发布流程见 [PUBLISH.md](PUBLISH.md)。
+
+## 配置
+
+`cordis.patch.yml` 中的 `memory-store` 默认值：
+
+```yaml
+protectedAge: 1
+expireAge: 5
+maxIndexLines: 60
+maxIndexBytes: 8192
+maxHits: 3
+maxActions: 3
+maxInjectChars: 1800
+maxPeriodSections: 3
+```
+
+`memory-guard` 显式设置 `scanEnabled: true`，并保留既有 `thresholdRatio`、`headroomTokens`、`conservativeReservedTokens`、`marginTokens`、`fallbackSteps` 与租约配置。压缩参数应与 preset 内的 `compaction-basic` 保持一致。`allowForcedHandoff`（默认 `true`）控制 `memory_handoff` 工具是否注册；关掉后只剩上下文压力一条触发路径。
+
+周期调整同时作用于扫描/L0 筛选和归档维护。例如 `protectedAge: 2, expireAge: 6` 表示保护 3 期，随后线性衰减，age≥6 才到期。`expireAge` 必须大于 `protectedAge`，无效倒置窗口回退默认值。
+
+`maxPeriodSections`（默认 3）是期志 `long-term/period-log` 的硬窗口：正文里「第 N 期」段落数超过它就拒绝写入（`MEMORY_BAD_ARGUMENT`），迫使写作者先把最老的一期压成一句。它只作用于 `period-log`，不影响其它 `long-term` 条目。
+
+## 文件结构
+
+```text
+my-memories/
+├── state.json                  # 当前清醒期、租约和最近归档信息
+├── short-term.md               # 最近上下文、悬空结论、待验证动作
+├── long-term/                  # 被动叙事条目及 zone 索引
+├── cache/                      # 主动可衰减条目及 zone 索引
+├── core/                       # 主动高门槛条目及 zone 索引
+├── recall/
+│   ├── L0.md                   # 有界人工可读索引
+│   └── catalog.json            # 机器元数据与冷索引
+├── trace/memory-scan.jsonl     # 扫描、注入、打开、引用等行为证据
+├── graveyard/cache-tombstones.jsonl
+└── pending/                    # 非租约持有者与兜底的待吸收待办
+```
+
+已有 `long-term/index.md` 与 `core/index.md` 可在首次扫描时惰性生成 catalog；不会为了建索引批量重写原正文。插件不会主动清空或重建整个 `my-memories/`。
+
+## 边界
+
+- 离线关键词匹配不是语义理解，不能承诺零误命中或零漏召回。
+- trace 记录可观察行为，不知道模型内心是否采用记忆。
+- 若会话中途切换到不可写目录，记忆写入可能被沙箱拒绝并记录警告。
+- 若注入后一直没有有效最终标记，插件会按配置步数执行一次 `unverified` 兜底归档，并在当前已接受步骤中要求助手简短提醒人工检查 `short-term.md` 与 `pending/`；不会为此额外唤醒模型。
+- `short-term.md`、`pending/` 与 `state.json` 不经过 `memory_write`；既有 wake、租约、归档所有权和 pending 语义不变。
+
+## 验证
+
+在包目录运行：
+
+```powershell
+node --test test/recall.test.js test/store.test.js test/guard.test.js test/tooling.test.js
+node --check keeper.js
+node --check guard.js
+node --check recall.js
+node --check store.js
+node --check tooling.js
+```
+
+测试覆盖默认/自定义衰减表、自定义周期一致性、并发修改/删除下的安全回滚、墓碑删除与 deleted 状态、首回合/后续 action、实际呈现 ids、空文本/纯附件扫描、Windows 大小写路径守卫、写入校验、opened/cited 不确认、两类归档维护及返回错误告警，以及扫描维护路径不发起额外 LLM 请求。2026-12-02 增补：`supersedes` 的降权、沉底与命中行标注；宽窗口的合取条件（单个弱命中不触发、两个才成立、有强命中时不叠加）；`aliases` 为空即拒绝写入；`memory_handoff` 的注册闸门、请求后注入、超时不自动归档、每会话一次与 owner 限制；交接标记必须位于最后一行（前面可有告别、后面不许有内容）。
+
+当前 Windows 开发验证结果为 **88 tests / 87 pass / 0 fail / 1 skip**；跳过项是仅在 POSIX 执行的大小写敏感专项。
+
+已在客户端预览版的隔离工作区完成两轮真实验收。第一轮（会话 `session-2470137f-43ec-4276-b261-59e42e44b8b8`）三轮验证：首轮正常回复且扫描零命中；第二轮 `memory_write` 成功、通用 `write` 被明确拒绝且正文未被污染；第三轮扫描命中 `runtime-probe`，实际呈现 id 与 trace 一致，正常回复完成，wake 保持 1。证据保留在 `.dsh/memory-v41-runtime-31db1dc8bd744d188012a0959ff7d2d9/`。
+
+2026-12-02 最终版（含 unverified `fallbackNotice`）重装后，在全新隔离目录 `.dsh/memory-v41-final-smoke-20261202T1723/` 完成四轮 smoke（会话 `session-5c176600-3350-4126-8396-8d5291117ca6`）：每轮 `memory-scan` 均先于真实用户消息；首轮 hits=0；第二轮 `memory_write` 写入 `final-smoke-v41` 成功、通用 `write` 被守卫明确拒绝；第三轮仅含 `smoke` 未命中（条目 trigger 为「最终烟测探针」，属正确的无误报行为）；第四轮含 trigger 的输入命中 `final-smoke-v41`，`presentedIds` 与 trace 一致。四轮均 `turn/end=completed`、wake=1。原有工作区 `my-memories/` 七个文件 SHA256 在测试前后逐一一致，未清理或覆盖。
+
+高压力真实归档、steering/取消/底层请求重试，以及标记与 `session_handoff` 同消息的分支未在真实客户端覆盖；unverified 兜底归档的 `fallbackNotice` 也未在真实归档中触发。代码和集成测试没有额外 LLM 生成调用，但生产运行时未另做模型请求插桩。
+
+## 变更记录
+
+本包没有 git 版本管理，改动以此处为准（倒序）。
+
+### 2026-12-02（清醒期 1，本轮：编号读法 + 主动交接）
+
+1. **编号读法统一为 1 起算**：persona 原先写「wake=0 是第 1 期」，与代码冲突——`normalizeState` 要求 `wake ≥ 1`（写 0 直接 `MEMORY_STATE_INVALID`）、注入与收尾文案都按「第 ${wake} 次」写、`createDefaultState()` 初值也是 1。按用户确认，提示词改为「wake=1 是第 1 期，wake=N 是第 N 期」，时间锚点说明同步改为「清醒期即 state.json 的 wake」。代码与既有 `state.json` 不需要迁移。
+2. **新增 `memory_handoff`（零参数工具）**：模型可在收尾点主动请求交接。调用只置进程内 `forceHandoff`，读写记忆与编号都不动；下一个 pre-step 才注入那条一次性整理指令，`wake` 仍只在「写出最终标记 + 仍是 owner + 未归档」三者同时成立时由 `keeper.archive` 推进。硬闸：只对 `memory-assistant` 顶层会话注册、每会话一次（`forcedHandoffUsed`）、必须 owner（否则报错且不写 `pending/`）、工具零参数无副作用、主动路径**没有** `unverified` 兜底（超时只提示，编号不动，避免「调一次工具然后装死」白拿一期），之后补上标记仍按 `verified` 归档。配置项 `allowForcedHandoff`（默认 `true`）可整体关掉。
+3. **标记的前置条件写进提示词**：明确「收到插件注入的交接指令并完成整理后」才输出 `[[MEMORY-HANDOFF]]`，口头说「交接」「晚安」不算。此前两期（`session-13b1cd63`、`session-efcfb161`）都在末轮输出了标记，但一次注入都没发生，标记在 `guard.js` 的 `!state.injected` 处被静默丢弃——这是一次真实的静默失效，不是编号逻辑的 bug。
+4. **标记只看最后一行**：检测从 `text.includes(...)` 改为 `hasHandoffMarker()`——去掉尾随空行后，最后一行必须恰好等于 `[[MEMORY-HANDOFF]]`。这样收尾前可以先说一句人话（「晚安」「这一期就到这里」），标记本身仍是不会被误认的机器字符串；正文里引用标记、或标记之后又补一句，都不再触发归档。persona 与注入指令同步改成「先回答 → 再告别 → 最后落标记」。没有新增配置项。
+5. **测试**：88 tests / 87 pass / 0 fail / 1 skip，新增 7 项用例（6 项 `memory_handoff` + 1 项标记位置）。
+
+**本轮排查记下的量**：本机 `contextWindow = 1048576`（会话日志实测，不是此前记忆里写的 131072——那是 `conservativeReservedTokens`）；按默认参数触发点约 90 万 tokens，两期实测压力 181,080 与 254,637，远未到达。这条记在记忆里，不在代码里。
+
+### 2026-12-02 早前（清醒期 1）
+
+1. **账本读数**：`memory-scan` 状态行追加「账本 写入N条 距上次K轮」；距上次写入 ≥3 轮且为 3 的倍数时附一句写入提醒。计数由 `onMemoryWrite` 钩子在写入成功后推进。注意：写入计数是进程内状态，重启 DSH 归零；轮次来自会话历史，会继续累计——同一行里「写入 0 条 / 距上次 21 轮」是正常的。
+2. **core 三问**：persona 提示词新增三问，全过才允许写 `core`，缺一写 `long-term`。
+3. **core 不删改**：同一处写明纠正旧认识的唯一方式是新增条目并用 `supersedes` 声明，不提供删除接口；旧条目原样保留。
+4. **`supersedes`**：`memory_write` 新增可选参数（≤8 项、每项 ≤160 字、须指向已存在且未删除的条目）；取代关系写进新条目 frontmatter；`recall` 侧用 `supersededIndex()` 反查，被取代条目 `effectivePriority` ×0.25、排序沉底、命中行标注 `supersededBy=`。
+5. **`aliases` 必填**：`store` 在构造条目后校验，为空抛 `MEMORY_BAD_ARGUMENT`。原因见「召回匹配口径」——长 trigger 只有整句复现才命中，没有 aliases 的条目等于不会被召回。
+6. **宽匹配窗口**：无强命中时，字符 bigram 覆盖率 ≥0.6 记一次弱命中，至少两个短语同时命中才成立（分数 = 2 × 弱命中数）；有强命中时照原权重、不叠加。
+7. **时间锚点与编号读法**：persona 提示词要求时间锚点同时写外部日期与清醒期（形如「2026-12-02 / 第 2 期」）；`wake` 从 0 起算。提示词不再提及具体工作区名，便于在其他工作区复用同一 preset。
+8. **测试**：81 tests / 80 pass / 0 fail / 1 skip。
+
+**已知未做**
+
+- 关窗不触发归档：`wake` 只在上下文压力达到触发点或模型显式请求交接时推进，普通关窗与重启都不算。
+- 主动交接路径只在单元测试里跑过，尚未在重启后的真实客户端里验证一次（工具注册、注入、标记、编号四条）。
+- guest 的「只写 `pending/`、不写正式记忆」是流程约定，不是代码锁——`isEligible` 只判 preset，不判租约身份。
