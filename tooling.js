@@ -240,6 +240,7 @@ export function createMemoryWriteTool(ctx, isEligible, hooks = {}) {
           revision: { type: 'integer', description: 'Positive entry revision enforced by the store.' },
           currentWake: { type: 'integer', description: 'Current positive wake number enforced by the store.' },
           always: { type: 'string', enum: ['approved', 'pending', 'none'], description: 'Standing-constraint state after this write.' },
+          alwaysRemoval: { type: 'boolean', description: 'True when removing a standing constraint still needs the user to confirm.' },
         },
         required: ['action', 'id', 'revision', 'currentWake'],
         additionalProperties: false,
@@ -252,7 +253,9 @@ export function createMemoryWriteTool(ctx, isEligible, hooks = {}) {
             ? `已迁移受管记忆：${value.id}（${value.from ?? '?'} → ${value.to ?? value.zone ?? '?'}，${value.path ?? ''}）。`
             : `已写入受管记忆：${value.id}（${value.zone}，${value.path}）。${value.always === 'pending'
               ? `常驻标记还是待确认：请让用户自己回复「确认常驻 ${value.id}」，那一回合才会转正并进常驻块。`
-              : value.always === 'approved' ? '常驻已生效。' : ''}`,
+              : value.alwaysRemoval === true
+                ? `取消常驻待确认：它仍在每回合注入，请让用户回复「取消常驻 ${value.id}」才会撤下。`
+                : value.always === 'approved' ? '常驻已生效。' : ''}`,
       }],
     },
     async execute(args, exec) {

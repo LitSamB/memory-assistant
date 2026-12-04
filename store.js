@@ -111,10 +111,11 @@ function numericOption(value, fallback, { integer = true, minimum = 0, maximum =
  * 只看用户自己打的字——模型的工具调用伪造不了这一句，所以这是代码层的同意闸门。
  */
 const ALWAYS_APPROVAL_TOKEN = /确认常驻[：:\s]*([a-z0-9][a-z0-9-]*)/gi
+const ALWAYS_REMOVAL_TOKEN = /取消常驻[：:\s]*([a-z0-9][a-z0-9-]*)/gi
 
-function alwaysApprovalTokens(text) {
+function alwaysTokens(text, pattern) {
   const found = []
-  for (const match of String(text ?? '').matchAll(ALWAYS_APPROVAL_TOKEN)) found.push(match[1].toLowerCase())
+  for (const match of String(text ?? '').matchAll(pattern)) found.push(match[1].toLowerCase())
   return [...new Set(found)]
 }
 
@@ -540,7 +541,9 @@ export class MemoryStore extends Service {
       let always = []
       let constraintsTruncated = false
       let alwaysPromoted = []
+      let alwaysRemoved = []
       let alwaysPendingIds = []
+      let alwaysRemovalIds = []
       let approvalError
       let status = 'ok'
       let error
@@ -548,14 +551,18 @@ export class MemoryStore extends Service {
       try {
         currentWake = await this._currentWake(agent)
         const snapshot = await this._readCatalog(agent)
-        // 常驻的「同意」只能来自用户输入：模型无法用工具调用伪造这句话。
-        const approval = await this._approvePendingAlways(agent, snapshot, String(input ?? ''), currentWake)
+        // 常驻的「同意」与「取消」都只能来自用户输入：模型无法用工具调用伪造这两句话。
+        const approval = await this._applyAlwaysTokens(agent, snapshot, String(input ?? ''), currentWake)
         const entries = approval.entries
         indexRevision = approval.indexRevision
         alwaysPromoted = approval.promoted
+        alwaysRemoved = approval.removed
         if (approval.error !== undefined) approvalError = approval.error
         alwaysPendingIds = entries
           .filter(entry => entry.zone === 'core' && entry.status === 'active' && entry.alwaysPending === true)
+          .map(entry => entry.id)
+        alwaysRemovalIds = entries
+          .filter(entry => entry.zone === 'core' && entry.status === 'active' && entry.alwaysRemovalPending === true)
           .map(entry => entry.id)
         const shortTerm = await this._snapshot(agent, 'short-term.md')
         const parsed = parseOpenActions(shortTerm.content ?? '')
@@ -606,6 +613,7 @@ export class MemoryStore extends Service {
         indexRevision,
         always,
         alwaysPendingIds,
+        alwaysRemovalIds,
         constraintsTruncated,
         ...(typeof ledger === 'string' && ledger !== '' ? { ledger } : {}),
         ...(error === undefined ? {} : { error }),
@@ -631,7 +639,9 @@ export class MemoryStore extends Service {
         alwaysIds: presentation.presentedAlwaysIds,
         alwaysTruncated: presentation.alwaysTruncated,
         alwaysPromoted,
+        alwaysRemoved,
         alwaysPendingIds,
+        alwaysRemovalIds,
         status,
         ...(error === undefined ? {} : { error }),
       }
@@ -651,43 +661,59 @@ export class MemoryStore extends Service {
   }
 
   /**
-   * 把用户确认过的「待确认常驻」转正。触发条件只有一个：用户这回合的原文里出现
-   * 「确认常驻 <id>」。模型的工具调用伪造不了用户输入，所以这一句就是同意本身。
-   * 失败不影响扫描：条目留在待确认，下一回合用户再说一次即可。
+   * 常驻的「同意」与「取消」都只能来自用户输入：用户这回合原文里出现
+   * 「确认常驻 <id>」才转正，出现「取消常驻 <id>」才撤下。模型的工具调用伪造不了
+   * 这两句话——升格与降级都得用户点头，模型只能申请。
+   * 失败不影响扫描：条目保持原状，下一回合用户再说一次即可。
    */
-  async _approvePendingAlways(agent, snapshot, input, currentWake) {
+  async _applyAlwaysTokens(agent, snapshot, input, currentWake) {
     const unchanged = {
       entries: snapshot.catalog.entries,
       indexRevision: snapshot.catalog.indexRevision,
       promoted: [],
+      removed: [],
       error: undefined,
     }
-    const wanted = new Set(alwaysApprovalTokens(input))
-    if (wanted.size === 0) return unchanged
-    const pending = snapshot.catalog.entries.filter(entry => entry.zone === 'core'
-      && entry.status === 'active' && entry.alwaysPending === true && wanted.has(entry.id))
-    if (pending.length === 0) return unchanged
+    const approve = new Set(alwaysTokens(input, ALWAYS_APPROVAL_TOKEN))
+    const remove = new Set(alwaysTokens(input, ALWAYS_REMOVAL_TOKEN))
+    if (approve.size === 0 && remove.size === 0) return unchanged
 
-    const approvedAt = new Date().toISOString()
-    const promotedIds = new Set(pending.map(entry => entry.id))
+    const toPromote = snapshot.catalog.entries.filter(entry => entry.zone === 'core'
+      && entry.status === 'active' && entry.alwaysPending === true && approve.has(entry.id))
+    const toRemove = snapshot.catalog.entries.filter(entry => entry.zone === 'core'
+      && entry.status === 'active' && entry.always === true && remove.has(entry.id))
+    if (toPromote.length === 0 && toRemove.length === 0) return unchanged
+
+    const at = new Date().toISOString()
+    const promotedIds = new Set(toPromote.map(entry => entry.id))
+    const removedIds = new Set(toRemove.map(entry => entry.id))
     const entries = snapshot.catalog.entries.map(entry => {
-      if (!promotedIds.has(entry.id)) return entry
-      const next = {
-        ...entry,
-        always: true,
-        alwaysApprovedAt: approvedAt,
-        alwaysApprovedWake: currentWake,
-        revision: (entry.revision ?? 0) + 1,
+      if (promotedIds.has(entry.id)) {
+        const next = { ...entry, always: true, alwaysApprovedAt: at, alwaysApprovedWake: currentWake, revision: (entry.revision ?? 0) + 1 }
+        delete next.alwaysPending
+        delete next.alwaysRequestedAt
+        delete next.alwaysRequestedWake
+        return next
       }
-      delete next.alwaysPending
-      delete next.alwaysRequestedAt
-      delete next.alwaysRequestedWake
-      return next
+      if (removedIds.has(entry.id)) {
+        const next = { ...entry, revision: (entry.revision ?? 0) + 1 }
+        delete next.always
+        delete next.alwaysPending
+        delete next.alwaysRequestedAt
+        delete next.alwaysRequestedWake
+        delete next.alwaysRemovalPending
+        delete next.alwaysRemovalRequestedAt
+        delete next.alwaysApprovedAt
+        delete next.alwaysApprovedWake
+        return next
+      }
+      return entry
     })
     const catalog = { ...snapshot.catalog, indexRevision: snapshot.catalog.indexRevision + 1, entries }
     try {
+      const changed = entries.filter(item => promotedIds.has(item.id) || removedIds.has(item.id))
       const changes = []
-      for (const entry of entries.filter(item => promotedIds.has(item.id))) {
+      for (const entry of changed) {
         const body = await this._snapshot(agent, entry.path)
         if (typeof body.content !== 'string') throw new Error(`读不到正文：${entry.path}`)
         changes.push({ path: entry.path, text: this._rewriteMetadata(body.content, entry) })
@@ -695,7 +721,13 @@ export class MemoryStore extends Service {
       changes.push({ path: CATALOG_PATH, text: this._catalogText(catalog) })
       changes.push(...this._indexChanges(catalog, 'core', currentWake))
       await this._commit(agent, changes, new Map([[CATALOG_PATH, snapshot]]))
-      return { entries, indexRevision: catalog.indexRevision, promoted: [...promotedIds], error: undefined }
+      return {
+        entries,
+        indexRevision: catalog.indexRevision,
+        promoted: [...promotedIds],
+        removed: [...removedIds],
+        error: undefined,
+      }
     } catch (cause) {
       return { ...unchanged, error: errorText(cause) }
     }
@@ -940,24 +972,37 @@ export class MemoryStore extends Service {
       }
       if (existing?.lastOpenedWake !== undefined) entry.lastOpenedWake = existing.lastOpenedWake
       if (existing?.lastPresentedWake !== undefined) entry.lastPresentedWake = existing.lastPresentedWake
-      // 常驻要用户点头才生效：这里只登记「待确认」，真正转正在 scan 里等用户打出
-      // 「确认常驻 <id>」。取消常驻是降级，可以直接生效。
+      // 升格要用户点头；撤下也一样——模型只能申请，不能自己把硬规则撤掉。
       const wantsAlways = args.always === undefined
-        ? (existing?.always === true || existing?.alwaysPending === true)
+        ? (existing?.always === true || existing?.alwaysPending === true || existing?.alwaysRemovalPending === true)
         : args.always
       if (!wantsAlways) {
-        delete entry.always
-        delete entry.alwaysPending
-        delete entry.alwaysRequestedAt
-        delete entry.alwaysRequestedWake
+        if (existing?.always === true) {
+          // 已生效的常驻：登记待取消，等用户说「取消常驻 <id>」；在此之前它继续生效。
+          entry.always = true
+          entry.alwaysRemovalPending = true
+          entry.alwaysRemovalRequestedAt = existing?.alwaysRemovalRequestedAt ?? new Date().toISOString()
+          delete entry.alwaysPending
+        } else {
+          delete entry.always
+          delete entry.alwaysPending
+          delete entry.alwaysRequestedAt
+          delete entry.alwaysRequestedWake
+          delete entry.alwaysRemovalPending
+          delete entry.alwaysRemovalRequestedAt
+        }
       } else if (existing?.always === true) {
         entry.always = true
         delete entry.alwaysPending
+        delete entry.alwaysRemovalPending
+        delete entry.alwaysRemovalRequestedAt
       } else {
         entry.alwaysPending = true
         entry.alwaysRequestedAt = existing?.alwaysRequestedAt ?? new Date().toISOString()
         entry.alwaysRequestedWake = existing?.alwaysRequestedWake ?? currentWake
         delete entry.always
+        delete entry.alwaysRemovalPending
+        delete entry.alwaysRemovalRequestedAt
       }
       // 没有 aliases 的条目永远不会被扫描命中：trigger 只有被整句复现才匹配。
       // 与其静默写进去一条死记忆，不如在这里挡住。
@@ -975,6 +1020,14 @@ export class MemoryStore extends Service {
         }
         if (wanted.length > 0) entry.supersedes = wanted
         else delete entry.supersedes
+        const blocked = wanted.find(candidate => snapshot.catalog.entries
+          .some(item => item.id === candidate && item.always === true))
+        if (blocked !== undefined) {
+          throw new MemoryStoreError(
+            `supersedes 不能指向已生效的常驻条目（${blocked}）：撤下常驻要用户确认「取消常驻 ${blocked}」`,
+            'MEMORY_BAD_ARGUMENT',
+          )
+        }
       }
       if (args.zone === 'core') {
         entry.evidenceType = args.evidenceType
@@ -1033,6 +1086,7 @@ export class MemoryStore extends Service {
         revision: entry.revision,
         currentWake,
         always: entry.always === true ? 'approved' : (entry.alwaysPending === true ? 'pending' : 'none'),
+        alwaysRemoval: entry.alwaysRemovalPending === true,
       }
     })
   }
@@ -1066,6 +1120,12 @@ export class MemoryStore extends Service {
       if (existing === undefined) throw new MemoryStoreError(`记忆条目不存在：${id}`, 'MEMORY_BAD_ARGUMENT')
       if (existing.status !== undefined && existing.status !== 'active') {
         throw new MemoryStoreError(`条目 ${id} 已退场（${existing.status}），不能迁移`, 'MEMORY_BAD_ARGUMENT')
+      }
+      if (existing.always === true) {
+        throw new MemoryStoreError(
+          `条目 ${id} 是已生效的常驻规则：撤下要用户确认，请先让用户回复「取消常驻 ${id}」再迁移`,
+          'MEMORY_BAD_ARGUMENT',
+        )
       }
       if (existing.zone === zone) throw new MemoryStoreError(`条目 ${id} 已经在 ${zone}`, 'MEMORY_BAD_ARGUMENT')
       // 只允许「降级到 cache」：long 是到期叙事、core 是写错区的条目，两者都可以

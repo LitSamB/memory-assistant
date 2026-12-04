@@ -18,7 +18,7 @@
 npm login                 # 浏览器/OTP 登录
 npm whoami                # 确认登录身份
 cd E:\Users\lenovo\Documents\deepseek-harness\default-workspace\memory-assistant
-node --test               # 应为 112 tests / 111 pass / 1 skip / 0 fail
+node --test               # 应为 113 tests / 112 pass / 1 skip / 0 fail
 npm pack --dry-run        # 看会打进 tarball 的文件清单
 ```
 

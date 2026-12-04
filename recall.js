@@ -647,12 +647,13 @@ function selectAlwaysForPresentation(source, options) {
   return { lines, ids, truncated, provided: items.length > 0 }
 }
 
-/** 状态行的常驻读数：只有本回合真有常驻条目（或被截断/有待确认）时才追加，旧状态行不变。 */
-function alwaysStatusSuffix(selection, pendingCount) {
+/** 状态行的常驻读数：只有本回合真有常驻条目（或被截断/有待确认/有待取消）时才追加，旧状态行不变。 */
+function alwaysStatusSuffix(selection, pendingCount, removalCount) {
   const parts = []
   if (selection.provided) parts.push(`always=${selection.ids.length}`)
   if (selection.truncated) parts.push('always_truncated=1')
   if (pendingCount > 0) parts.push(`always_pending=${pendingCount}`)
+  if (removalCount > 0) parts.push(`always_removal=${removalCount}`)
   return parts.length === 0 ? '' : ` ${parts.join(' ')}`
 }
 
@@ -684,7 +685,8 @@ export function buildRecallPresentation(scan, options = DEFAULT_RECALL_OPTIONS) 
   const hasAlways = alwaysSelection.lines.length > 0
   const presentedAlwaysIds = [...new Set(alwaysSelection.ids)]
   const pendingCount = Array.isArray(source.alwaysPendingIds) ? source.alwaysPendingIds.length : 0
-  const statusLine = `memory-scan: status=ok hits=${hits.length} actions=${actions.length}${alwaysStatusSuffix(alwaysSelection, pendingCount)}${ledgerSuffix(source.ledger)}`
+  const removalCount = Array.isArray(source.alwaysRemovalIds) ? source.alwaysRemovalIds.length : 0
+  const statusLine = `memory-scan: status=ok hits=${hits.length} actions=${actions.length}${alwaysStatusSuffix(alwaysSelection, pendingCount, removalCount)}${ledgerSuffix(source.ledger)}`
   // 常驻块与状态行一起构成「头部」：总预算不够时只裁 hits/actions，不裁头部。
   const headLines = hasAlways ? [statusLine, ALWAYS_HEADER, ...alwaysSelection.lines] : [statusLine]
   const head = headLines.join('\n')
