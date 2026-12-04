@@ -13,7 +13,9 @@ export const DEFAULT_RECALL_OPTIONS = Object.freeze({
   maxActions: 3,
   maxInjectChars: 1800,
   // 常驻约束块自己的预算：独立于 maxHits/maxActions，也独立于 maxInjectChars。
-  maxAlwaysChars: 600,
+  // 单条常驻摘要的上限另算（maxAlwaysSummaryChars）：常驻块每回合都注入，摘要要短到能当规则读。
+  maxAlwaysChars: 900,
+  maxAlwaysSummaryChars: 80,
   protectedAge: 1,
   expireAge: 5,
 })
@@ -426,19 +428,23 @@ export function selectAlwaysEntries(entries, options = DEFAULT_RECALL_OPTIONS) {
     || compareText(stringField(left.id), stringField(right.id)))
 
   const maximum = optionInteger(options, 'maxAlwaysChars', DEFAULT_RECALL_OPTIONS.maxAlwaysChars)
+  // total 是全部生效常驻条目的总开销（不管放不放得下），used 是实际装进去的；
+  // 写入侧靠这两个数判断「加这一条会不会溢出」，读取侧只看 truncated 决定截断标记。
+  const costs = candidates.map(alwaysLineCost)
+  const total = costs.reduce((sum, cost) => sum + cost, 0)
   const selected = []
   let used = 0
   let truncated = false
-  for (const entry of candidates) {
-    const cost = alwaysLineCost(entry)
+  for (let index = 0; index < candidates.length; index += 1) {
+    const cost = costs[index]
     if (used + cost > maximum) {
       truncated = true
       break
     }
-    selected.push(entry)
+    selected.push(candidates[index])
     used += cost
   }
-  return { entries: selected, truncated }
+  return { entries: selected, truncated, used, total }
 }
 
 function actionFromFields(fields) {

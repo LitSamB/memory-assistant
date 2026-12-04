@@ -61,7 +61,8 @@ Memory Assistant 是一个 DeepSeek Harness 记忆型预设插件。它把记忆
 
 - 每回合 `scan` 先编译常驻块再匹配：块放在状态行之后、命中之前，标题固定为「常驻约束（硬规则，必须遵守；不是可选背景）」，每行形如 `- id=<id> | summary=<summary>`（只放摘要，不放正文与路径）。
 - 常驻条目不参与命中匹配（不会重复出现在 hits 里），也不占用 `maxHits` / `maxActions`；它们不进 `markInjected`，因此不增长 `presentCount`——常驻是「每回合都在」，不需要再用呈现次数证明自己在用。
-- 预算：`maxAlwaysChars`（默认 600，只算条目行、不含标题行）。超出时按 `basePriority` 降序 → 最近确认清醒期降序 → id 升序保留前缀，状态行追加 `always_truncated=1`；状态行的 `always=N` 是**实际呈现**条数。总预算 `maxInjectChars` 不够时先裁命中与动作，不裁常驻块。
+- 预算：`maxAlwaysChars`（默认 900，只算条目行、不含标题行）。写入时先算总账：加进去放不下就**整条拒写**（`MEMORY_BAD_ARGUMENT`，错误里报「需要 X/900 字符」），不允许静默截断——被截掉的规则等于不存在，而且没人会发现。读取侧遇到历史数据超预算时仍按 `basePriority` 降序 → 最近确认清醒期降序 → id 升序保留前缀，并给状态行加 `always_truncated=1`；状态行的 `always=N` 是**实际呈现**条数。总预算 `maxInjectChars` 不够时先裁命中与动作，不裁常驻块。
+- 单条上限：`maxAlwaysSummaryChars`（默认 80）。常驻摘要要短到能当规则读；普通（非常驻）core 条目的 summary 仍可到 200 字。
 - 生效条件与 core 其它语义一致：`status=active`、未被 `supersedes` 取代。被取代的条目不再常驻（但仍可作为普通命中出现，带 `supersededBy`）；`action=move` 把 core 降到 cache 时标记会被清掉。
 - 留痕：`memory-scan` trace 增 `alwaysIds`（实际呈现的常驻 id）与 `alwaysTruncated`，与 `presentedHitIds` 并列。
 - 更新已有条目时未传 `always` 保持原值，显式传 `false` 才取消常驻。
@@ -142,13 +143,14 @@ maxHits: 3
 maxSearchHits: 5
 maxActions: 3
 maxInjectChars: 1800
-maxAlwaysChars: 600
+maxAlwaysChars: 900
+maxAlwaysSummaryChars: 80
 maxPeriodSections: 3
 ```
 
 `maxCoreLines` / `maxLongLines` / `maxCacheLines` 是 `recall/L0.md` 的分区配额：每个区只列前几条，其余压成一行指针指向该区的 `index.md`。core 只增不减，不封顶会把整页吃满；cache 自身有衰减退场，long 目前只有期志一条。`maxIndexLines` / `maxIndexBytes` 仍作为整体兜底。
 
-`maxAlwaysChars`（默认 600）是常驻约束块自己的预算，与 `maxInjectChars` 相互独立、且在总预算里优先：调小会让常驻条目按优先级截断（状态行带 `always_truncated=1`），调大则挤占同一回合里命中与动作的空间——总预算并不因此变大。
+`maxAlwaysChars`（默认 900）是常驻约束块自己的预算，与 `maxInjectChars` 相互独立、且在总预算里优先：900 约装 6 条（每行 `id`+`summary` 约 100–150 字符）。**写入侧会先算这笔账**——加进去放不下就整条拒写（`MEMORY_BAD_ARGUMENT`，带「需要 X/900 字符」），不会等到注入时静默截断；读取侧仍保留截断能力（历史数据、手工改过的文件）。`maxAlwaysSummaryChars`（默认 80）限制单条常驻摘要的长度：常驻块每回合都注入，摘要要短到能当规则读；普通（非常驻）core 条目的 summary 仍是 200 字上限。调大 `maxAlwaysChars` 等于每回合多交固定上下文税，不建议超过 1200。
 
 `memory-guard` 显式设置 `scanEnabled: true`，并保留既有 `thresholdRatio`、`headroomTokens`、`conservativeReservedTokens`、`marginTokens`、`fallbackSteps` 与租约配置。压缩参数应与 preset 内的 `compaction-basic` 保持一致。`allowForcedHandoff`（默认 `true`）控制 `memory_handoff` 工具是否注册；关掉后只剩上下文压力一条触发路径。
 
@@ -203,16 +205,23 @@ node --check tooling.js
 - 索引与召回：`supersedes` 降权/沉底/命中行标注、宽窗口合取、L0 分区配额与指针行、`confirmedAt` 排序、zone index 与 L0 同源、`memory_search` 只读且不改计数。
 - 交接与归档：`memory_handoff` 的注册闸门/每会话一次/owner 限制、标记必须位于最后一行、两类归档维护、墓碑删除与 deleted 状态、`unverified` 兜底告警。
 - 扫描：首回合与后续 action、实际呈现 ids、空文本/纯附件、命中与错误的区分。
-- 常驻约束：`always` 仅 core 合法（非 core 与非布尔值在写文件前拒绝）、无关输入仍注入、不重复进 hits、不占 `maxHits`、超 `maxAlwaysChars` 按序截断与 `always_truncated=1`、trace 的 `alwaysIds` 与呈现一致、更新未传标记保持原值、被 `supersede` 后不再常驻。
+- 常驻约束：`always` 仅 core 合法（非 core 与非布尔值在写文件前拒绝）、无关输入仍注入、不重复进 hits、不占 `maxHits`、超 `maxAlwaysChars` 按序截断与 `always_truncated=1`、trace 的 `alwaysIds` 与呈现一致、更新未传标记保持原值、被 `supersede` 后不再常驻、摘要超 80 字拒写、预算不足拒写且不落文件。
 - 守卫与依赖边界：Windows 大小写路径守卫、`opened/cited` 不确认、扫描与维护不发起额外 LLM 请求。
 
-当前 Windows 开发验证结果为 **112 tests / 111 pass / 0 fail / 1 skip**；跳过项是仅在 POSIX 执行的大小写敏感专项。
+当前 Windows 开发验证结果为 **114 tests / 113 pass / 0 fail / 1 skip**；跳过项是仅在 POSIX 执行的大小写敏感专项。
 
 真实客户端：在隔离工作区跑过两轮 smoke（扫描先于用户消息、`memory_write` 成功、通用 `write` 被守卫拒绝、第四轮命中与呈现 id 一致、wake 不动、原工作区文件哈希未变）；归档链路在发布版上真实跑通两次（`lastArchive.by` 均为上一会话）。未覆盖的是高压力归档、steering/取消/底层重试、标记与 `session_handoff` 同消息，以及 `fallbackNotice` 的真实触发。
 
 ## 变更记录
 
 倒序，最新的在最上面。仓库本身用 git 管理（`git log` 可查），这里留一份给不看 git 的读者。
+
+### 2026-12-04（常驻块预算与写入闸门 / 0.3.1）
+
+1. **问题**：0.3.0 的 `maxAlwaysChars` 是 600。实测一行 `- id=… | summary=…` 约 100–150 字符（光 id 就占 30–50），600 只装得下 4 条；而且超额时是**注入时静默截掉末尾**——标了第五条，规则却没进上下文，只有 trace 里的 `always_truncated=1` 能看出来，人看不见。对「硬规则」来说这是最坏的失败方式。
+2. **改法**：默认 600 → 900（约 6 条）；新增 `maxAlwaysSummaryChars`（默认 80）限制单条常驻摘要；**写入侧先算总账**——加进去放不下就整条拒写（`MEMORY_BAD_ARGUMENT`，错误里报「需要 X/900 字符」），摘要超 80 字同样拒写，两者都在落文件之前判。读取侧仍保留截断能力（历史数据、手工改过的文件可能超预算），并标 `always_truncated=1`。
+3. **取舍**：为什么不继续加预算——总注入预算是 1800，常驻占得越多，同一回合的命中与动作越少；900 是「6 条规则」的合理上限。真要放更多规则，应该合并成一条「常驻约束集」，而不是加数字。
+4. **测试**：114 tests / 113 pass / 0 fail / 1 skip（基线 112 条全过 + 新增 2 条：摘要超限拒写、预算不足拒写且不落文件）。
 
 ### 2026-12-04（core 常驻约束 / 0.3.0）
 

@@ -119,7 +119,7 @@ export class MemoryStore extends Service {
   _options() {
     const source = this.config
     const options = { ...DEFAULT_RECALL_OPTIONS }
-    for (const key of ['maxIndexLines', 'maxIndexBytes', 'maxCoreLines', 'maxLongLines', 'maxCacheLines', 'maxHits', 'maxSearchHits', 'maxActions', 'maxInjectChars', 'maxAlwaysChars', 'protectedAge', 'expireAge']) {
+    for (const key of ['maxIndexLines', 'maxIndexBytes', 'maxCoreLines', 'maxLongLines', 'maxCacheLines', 'maxHits', 'maxSearchHits', 'maxActions', 'maxInjectChars', 'maxAlwaysChars', 'maxAlwaysSummaryChars', 'protectedAge', 'expireAge']) {
       if (typeof source[key] === 'number' && Number.isFinite(source[key]) && source[key] >= 0) {
         options[key] = Math.floor(source[key])
       }
@@ -891,6 +891,22 @@ export class MemoryStore extends Service {
 
       const entries = snapshot.catalog.entries.filter(item => item.id !== id)
       entries.push(entry)
+      // 常驻是每回合注入的硬规则：写入口要拒绝「装不下」的写入，而不是让读取侧静默截掉末尾——
+      // 被截掉的规则等于不存在，而且没人会发现。读取侧仍保留截断能力（历史数据、手工改文件）。
+      const options = this._options()
+      if (entry.always === true && charLength(entry.summary) > options.maxAlwaysSummaryChars) {
+        throw new MemoryStoreError(
+          `常驻条目的 summary 不得超过 ${options.maxAlwaysSummaryChars} 字（当前 ${charLength(entry.summary)} 字）：常驻块每回合都注入，摘要要短到能当规则读`,
+          'MEMORY_BAD_ARGUMENT',
+        )
+      }
+      const alwaysSelection = selectAlwaysEntries(entries, options)
+      if (alwaysSelection.truncated) {
+        throw new MemoryStoreError(
+          `常驻块超出预算：需要 ${alwaysSelection.total}/${options.maxAlwaysChars} 字符，放不下的规则会被整条丢弃，所以这里直接拒写。请合并条目或缩短 summary`,
+          'MEMORY_BAD_ARGUMENT',
+        )
+      }
       const catalog = {
         ...snapshot.catalog,
         indexRevision: snapshot.catalog.indexRevision + 1,

@@ -940,3 +940,36 @@ test('被 supersede 的常驻条目不再常驻，新条目接替；旧条目仍
   assert.equal(related.hits[0].supersededBy, 'new-rule')
   assert.deepEqual(related.presentedAlwaysIds, ['new-rule'])
 })
+
+test('常驻条目 summary 超过 80 字直接拒写，80 字边界可写', async t => {
+  const env = await fixture(t)
+  await assert.rejects(
+    env.store.writeEntry(env.agent, { ...args('core', 'long-summary'), always: true, summary: '规'.repeat(81) }),
+    { code: 'MEMORY_BAD_ARGUMENT' },
+  )
+  assert.equal(env.fs.files.size, 0)
+
+  await env.store.writeEntry(env.agent, { ...args('core', 'edge-summary'), always: true, summary: '规'.repeat(80) })
+  const scan = await env.store.scan(env.agent, { input: '无关输入', turn: 1, messageId: 'm-1' })
+  assert.deepEqual(scan.presentedAlwaysIds, ['edge-summary'])
+  assert.equal(scan.alwaysTruncated, false)
+})
+
+test('常驻块超出 maxAlwaysChars 时写入直接失败，不静默截断', async t => {
+  const env = await fixture(t, { maxAlwaysChars: 120 })
+  await env.store.writeEntry(env.agent, { ...args('core', 'rule-a'), always: true, summary: 'A'.repeat(20) })
+  const first = (await env.catalog()).entries.length
+
+  // 第二条加进去需要 126/120 字符：写入口拒绝，且不落任何文件。
+  await assert.rejects(
+    env.store.writeEntry(env.agent, { ...args('core', 'rule-b'), always: true, summary: 'B'.repeat(60) }),
+    { code: 'MEMORY_BAD_ARGUMENT', message: /常驻块超出预算：需要 126\/120 字符/ },
+  )
+  const catalog = await env.catalog()
+  assert.equal(catalog.entries.length, first)
+  assert.equal(catalog.entries.some(entry => entry.id === 'rule-b'), false)
+
+  const scan = await env.store.scan(env.agent, { input: '无关输入', turn: 1, messageId: 'm-1' })
+  assert.deepEqual(scan.presentedAlwaysIds, ['rule-a'])
+  assert.equal(scan.alwaysTruncated, false)
+})

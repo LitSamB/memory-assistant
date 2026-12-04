@@ -60,7 +60,8 @@ test('精确导出十一个 API，默认配置符合草案', () => {
     maxHits: 3,
     maxActions: 3,
     maxInjectChars: 1800,
-    maxAlwaysChars: 600,
+    maxAlwaysChars: 900,
+    maxAlwaysSummaryChars: 80,
     protectedAge: 1,
     expireAge: 5,
   })

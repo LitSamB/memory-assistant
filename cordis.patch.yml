@@ -163,7 +163,10 @@
         maxActions: 3
         maxInjectChars: 1800
         # 常驻约束块（always=true 的 core）自己的预算：独立于 maxHits/maxActions/maxInjectChars。
-        maxAlwaysChars: 600
+        # 900 约装 6 条（每条 id+summary 约 100–150 字符）；放不下时写入侧直接拒写，不静默截断。
+        maxAlwaysChars: 900
+        # 单条常驻 summary 的上限：常驻块每回合都注入，摘要要短到能当规则读。
+        maxAlwaysSummaryChars: 80
         # 期志（long-term/period-log）正文里最多允许的「第 N 期」段数；超出直接拒绝写入。
         maxPeriodSections: 3
 
