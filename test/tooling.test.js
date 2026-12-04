@@ -68,6 +68,36 @@ function guardExecution(name, filePath, agent) {
   return { name, agent, arguments: { file_path: filePath } }
 }
 
+/**
+ * 按宿主支持的 schema 子集校验一个实际输出值。
+ * 这条断言是为了拦「execute 返回了合法结果、却被宿主以 invalid output 拒掉」这类错：
+ * 例如可选字段回了 null，而 schema 声明的是 string。
+ */
+function assertMatchesSchema(schema, value, path = 'value') {
+  if (schema.type === 'object') {
+    assert.ok(value !== null && typeof value === 'object' && !Array.isArray(value), `${path} 应为对象`)
+    for (const key of schema.required ?? []) assert.ok(Object.hasOwn(value, key), `${path}.${key} 缺失`)
+    for (const [key, child] of Object.entries(schema.properties ?? {})) {
+      if (!Object.hasOwn(value, key)) continue
+      assertMatchesSchema(child, value[key], `${path}.${key}`)
+    }
+    if (schema.additionalProperties === false) {
+      const allowed = new Set(Object.keys(schema.properties ?? {}))
+      for (const key of Object.keys(value)) assert.ok(allowed.has(key), `${path}.${key} 不在 schema 里`)
+    }
+    return
+  }
+  if (schema.type === 'array') {
+    assert.ok(Array.isArray(value), `${path} 应为数组`)
+    for (const [index, item] of value.entries()) assertMatchesSchema(schema.items, item, `${path}[${index}]`)
+    return
+  }
+  if (schema.type === 'string') assert.equal(typeof value, 'string', `${path} 应为 string`)
+  if (schema.type === 'integer') assert.ok(Number.isInteger(value), `${path} 应为整数`)
+  if (schema.type === 'number') assert.ok(Number.isFinite(value), `${path} 应为数字`)
+  if (Array.isArray(schema.enum)) assert.ok(schema.enum.includes(value), `${path} 不在 enum 里`)
+}
+
 function assertHostSchemaSubset(schema, path = 'schema') {
   const supported = new Set([
     'type', 'oneOf', 'properties', 'required', 'additionalProperties', 'items', 'enum', 'const',
@@ -247,7 +277,7 @@ test('memory_search 只读路由、schema 合法、非目标会话拒绝，空�
   const searches = []
   ctx.memoryStore.search = async (_agent, args) => {
     searches.push(args)
-    return { query: args.query, zone: args.zone ?? null, wake: 2, terms: ['旧事'], hits: [] }
+    return { query: args.query, ...(args.zone ? { zone: args.zone } : {}), wake: 2, terms: ['旧事'], hits: [] }
   }
   const tool = createMemorySearchTool(ctx, candidate => candidate?.id === 'eligible')
   assert.equal(tool.name, 'memory_search')
@@ -258,6 +288,7 @@ test('memory_search 只读路由、schema 合法、非目标会话拒绝，空�
 
   const value = await tool.execute({ query: '旧事' }, { agent })
   assert.deepEqual(searches, [{ query: '旧事', zone: undefined, limit: undefined }])
+  assertMatchesSchema(tool.output.schema, value)
   const rendered = tool.output.render({}, value)
   assert.equal(rendered.length, 1)
   assert.equal(rendered[0].type, 'text')
@@ -270,6 +301,19 @@ test('memory_search 只读路由、schema 合法、非目标会话拒绝，空�
   })
   assert.match(withHit[0].text, /core\/a\.md/)
   assert.match(withHit[0].text, /supersededBy=b/)
+
+  // 线上踩过：不传 zone 时回了 null，宿主以 invalid output 拒绝整个工具调用。
+  const withHitValue = {
+    query: '旧事',
+    wake: 2,
+    terms: ['旧事'],
+    hits: [{ id: 'a', zone: 'core', summary: '摘要', path: 'core/a.md', score: 4, present: 1, open: 0, age: 1 }],
+  }
+  assertMatchesSchema(tool.output.schema, withHitValue)
+  assert.throws(
+    () => assertMatchesSchema(tool.output.schema, { query: '旧事', zone: null, hits: [] }),
+    /zone 应为 string/,
+  )
 
   await assert.rejects(tool.execute({ query: '旧事' }, { agent: other }), /仅在 Memory Assistant/)
   assert.equal(searches.length, 1)

@@ -199,6 +199,8 @@ test('search 只读检索：命中、zone 过滤、预算、留痕，且不改�
 
   const both = await env.store.search(env.agent, { query: '季度复盘' })
   assert.equal(both.hits.length, 2)
+  // 不传 zone 时不能回 null：工具输出 schema 把它声明成 string。
+  assert.equal(Object.hasOwn(both, 'zone'), false)
   assert.deepEqual(both.hits.map(hit => hit.id).sort(), ['search-a', 'search-b'])
   for (const hit of both.hits) {
     assert.ok(hit.summary.length > 0 && hit.path.startsWith(`${hit.zone === 'long' ? 'long-term' : hit.zone}/`))

@@ -651,7 +651,8 @@ export class MemoryStore extends Service {
       }
       return {
         query: text,
-        zone: zone ?? null,
+        // zone 不传时不要回 null：工具输出 schema 里它是 string，宿主会拒绝 null。
+        ...(zone === undefined || zone === null ? {} : { zone }),
         wake: currentWake,
         terms: matched.terms,
         hits,
