@@ -15,6 +15,16 @@ Memory Assistant 是一个 DeepSeek Harness 记忆型预设插件。它把记忆
 
 `L0/L1/L2` 只表示读取深度：插件每回合用 `trigger`/`aliases` 做有界匹配并给出候选摘要；`recall/L0.md` 是**有界概览**——每个区只列前几条，其余压成一行指针指向该区的 `index.md`（那里才是全量）；模型被问到旧事或显式需要时才读它、再打开条目全文。长期记忆不默认进入上下文。
 
+### 三个工具
+
+三个工具都只在 Memory Assistant 会话里出现。
+
+| 工具 | 作用 | 副作用 |
+|---|---|---|
+| `memory_write` | `long-term` / `cache` / `core` 的统一写入口：新增、更新、`confirm`、`action=move`（降级到 cache） | 改正文、catalog、L0 与 zone index；刷新确认期 |
+| `memory_search` | 只读检索：按问题在 trigger/aliases 上匹配，返回至多 `maxSearchHits` 条摘要与路径 | 只追加一条 `memory-search` trace；不动计数与确认期 |
+| `memory_handoff` | 请求一次交接：只登记，由下一个模型步注入整理指令 | 不写记忆、不改 `state.json`；编号仍要等最终标记 |
+
 ### 离线扫描与自然回复
 
 - 每个真实用户回合扫描一次；工具续步和同一消息 retry 不重复扫描，新用户输入会重新扫描。
@@ -79,7 +89,7 @@ retention = 1                         if age <= protectedAge
 
 - 根据当前模型上下文窗口、输出预留和压缩参数计算触发点，在压缩前注入一次整理指令。
 - 也可由模型主动调用零参数工具 `memory_handoff` 请求交接：它只登记请求并让下一个模型步注入同一条整理指令，不写记忆、不改 `state.json`。每会话一次、仅租约持有者可用；主动路径没有 `unverified` 兜底，注入后迟迟不见最终标记只会得到一条提示，编号不动。
-- 注入过的会话才认 `[[MEMORY-HANDOFF]]`，并且**只认最后一行**：前面可以写告别或收尾话，标记之后再有内容就不算。没有注入就自己输出标记不会归档（此前两期正是这样，编号一直停在 1）。
+- 注入过的会话才认 `[[MEMORY-HANDOFF]]`，并且**只认最后一行**：前面可以写告别或收尾话，标记之后再有内容就不算。没有注入就自己输出标记不会归档（早期版本踩过一次，编号一直不动）。
 - 通过租约、心跳和 epoch 围栏保护 `state.json`；非持有者可把待办写入 `pending/`，不直接推进编号。
 - 检测到 `session_handoff` 工具时，可配合 `dsh-handoff-session` 继续到新会话；没有该工具时仍会写入和归档，只改为提示手动新建会话。
 - 记忆读取、写入和核验默认不进入回复主题。插件通过提示和可选工具收尾，不能保证强制停止当前会话。
@@ -89,7 +99,7 @@ retention = 1                         if age <= protectedAge
 1. 安装并启用 `dsh-memory-assistant`：
 
    ```sh
-   # 从 npm（发布后）
+   # 从 npm
    dsh plugin --profile desktop add dsh-memory-assistant
 
    # 或从本地目录（开发/内测）
@@ -170,42 +180,43 @@ node --check store.js
 node --check tooling.js
 ```
 
-测试覆盖默认/自定义衰减表、自定义周期一致性、并发修改/删除下的安全回滚、墓碑删除与 deleted 状态、首回合/后续 action、实际呈现 ids、空文本/纯附件扫描、Windows 大小写路径守卫、写入校验、opened/cited 不确认、两类归档维护及返回错误告警，以及扫描维护路径不发起额外 LLM 请求。2026-12-02 增补：`supersedes` 的降权、沉底与命中行标注；宽窗口的合取条件（单个弱命中不触发、两个才成立、有强命中时不叠加）；`aliases` 为空即拒绝写入；`memory_handoff` 的注册闸门、请求后注入、超时不自动归档、每会话一次与 owner 限制；交接标记必须位于最后一行（前面可有告别、后面不许有内容）。2026-12-03 增补：L0 同档内按 `confirmedAt` 倒序、缺字段回落 id、跨 wake 仍以 wake 为准；写入与 `confirm` 落时间戳后 L0 顺序随之翻转（`Date` mock timers）；L0 分区配额截断 + 指针行，core 段按呈现次数优先而 cache 仍按新鲜度；`core → cache` 降级保留正文与 evidence；zone index 与 L0 分区同源排序（字母序会让位给使用次数/新鲜度）；`memory_search` 只读检索的命中、zone 过滤、预算、trace 与「不改计数」。
+测试覆盖：
+
+- 衰减与周期：默认/自定义衰减表、自定义周期一致性（扫描与维护同源）。
+- 写入与并发：字段校验、`aliases` 为空拒绝、并发修改/删除下的回滚、版本冲突不覆盖外部新版本。
+- 索引与召回：`supersedes` 降权/沉底/命中行标注、宽窗口合取、L0 分区配额与指针行、`confirmedAt` 排序、zone index 与 L0 同源、`memory_search` 只读且不改计数。
+- 交接与归档：`memory_handoff` 的注册闸门/每会话一次/owner 限制、标记必须位于最后一行、两类归档维护、墓碑删除与 deleted 状态、`unverified` 兜底告警。
+- 扫描：首回合与后续 action、实际呈现 ids、空文本/纯附件、命中与错误的区分。
+- 守卫与依赖边界：Windows 大小写路径守卫、`opened/cited` 不确认、扫描与维护不发起额外 LLM 请求。
 
 当前 Windows 开发验证结果为 **101 tests / 100 pass / 0 fail / 1 skip**；跳过项是仅在 POSIX 执行的大小写敏感专项。
 
-已在客户端预览版的隔离工作区完成两轮真实验收。第一轮（会话 `session-2470137f-43ec-4276-b261-59e42e44b8b8`）三轮验证：首轮正常回复且扫描零命中；第二轮 `memory_write` 成功、通用 `write` 被明确拒绝且正文未被污染；第三轮扫描命中 `runtime-probe`，实际呈现 id 与 trace 一致，正常回复完成，wake 保持 1。证据保留在 `.dsh/memory-v41-runtime-31db1dc8bd744d188012a0959ff7d2d9/`。
-
-2026-12-02 最终版（含 unverified `fallbackNotice`）重装后，在全新隔离目录 `.dsh/memory-v41-final-smoke-20261202T1723/` 完成四轮 smoke（会话 `session-5c176600-3350-4126-8396-8d5291117ca6`）：每轮 `memory-scan` 均先于真实用户消息；首轮 hits=0；第二轮 `memory_write` 写入 `final-smoke-v41` 成功、通用 `write` 被守卫明确拒绝；第三轮仅含 `smoke` 未命中（条目 trigger 为「最终烟测探针」，属正确的无误报行为）；第四轮含 trigger 的输入命中 `final-smoke-v41`，`presentedIds` 与 trace 一致。四轮均 `turn/end=completed`、wake=1。原有工作区 `my-memories/` 七个文件 SHA256 在测试前后逐一一致，未清理或覆盖。
-
-高压力真实归档、steering/取消/底层请求重试，以及标记与 `session_handoff` 同消息的分支未在真实客户端覆盖；unverified 兜底归档的 `fallbackNotice` 也未在真实归档中触发。代码和集成测试没有额外 LLM 生成调用，但生产运行时未另做模型请求插桩。
+真实客户端：在隔离工作区跑过两轮 smoke（扫描先于用户消息、`memory_write` 成功、通用 `write` 被守卫拒绝、第四轮命中与呈现 id 一致、wake 不动、原工作区文件哈希未变）；归档链路在发布版上真实跑通两次（`lastArchive.by` 均为上一会话）。未覆盖的是高压力归档、steering/取消/底层重试、标记与 `session_handoff` 同消息，以及 `fallbackNotice` 的真实触发。
 
 ## 变更记录
 
-本包没有 git 版本管理，改动以此处为准（倒序）。
+倒序，最新的在最上面。仓库本身用 git 管理（`git log` 可查），这里留一份给不看 git 的读者。
 
-### 2026-12-03（清醒期 3，本轮：L0 改成有界概览 + 排序补两个信号）
+### 2026-12-03（L0 概览与排序、zone index 同源、memory_search）
 
-1. **问题**：L0 名义上是「完整索引」，实际被 8 KiB 字节预算截断（60 行上限远未用到）。清醒期 3 实测：36 条活跃只装 21 行 8159/8192 字节，缺的 15 条全是 cache。更麻烦的是 core 只增不减——core 平均 367 字节/条，22 条就能单独吃满整页，届时 L0 退化成 core 的单调列表，cache 一行也进不去。
+1. **问题**：L0 名义上是「完整索引」，实际被 8 KiB 字节预算截断（60 行上限远未用到）。实测：36 条活跃只装 21 行 8159/8192 字节，缺的 15 条全是 cache。更麻烦的是 core 只增不减——core 平均 367 字节/条，22 条就能单独吃满整页，届时 L0 退化成 core 的单调列表，cache 一行也进不去。
 2. **结构改造**：`recall/L0.md` 从「全量行列表」改成「分区配额概览 + 指针行」：标题行 → 每区一段（`## <zone> · N 条 · 全量见 <zone>/index.md` → 前 K 条 → `… 其余 M 条见 <zone>/index.md`）。配额是新配置项 `maxCoreLines: 4` / `maxLongLines: 1` / `maxCacheLines: 12`；`maxIndexLines` / `maxIndexBytes` 降为整体兜底。全量列表由三个 zone index 承担（本来就在每次写入时重排），L0 不再假装自己是全量。
 3. **排序补两个信号**：其一 `confirmedAt`（ISO 8601，`writeEntry` / `moveEntry` / `confirmEntry` 三处落），插在 `lastConfirmedWake` 之后、`id` 之前——清醒期是粗粒度，同一期内写入的条目 wake 相同，没有毫秒时间戳就只能由字母序决定谁进 L0。其二 core 段按 `presentCount` 优先：core 只增不减，用「最常被扫描命中」当唯一现成的使用信号，比「最新 4 条」更能代表这个人真正在用的约束；cache 不看它，仍由衰减档和 `confirmedAt` 决定。
 4. **兼容与实测**：`confirmedAt` 是可选字段，缺省按 0 处理（排在同档带时间戳的条目之后），旧 catalog 不迁移。用真实 catalog 渲染：36 条活跃 → 可见 17 条（core 4 / long 1 / cache 12）+ 19 条指针，8159 → 7194 字节；core 段前四为 `pattern-theory-of-self`(30)、`not-an-experiment-a-real-conversation`(11)、`sandbox-permissions-off-on-purpose`(10)、`memory-accounting-design`(6)。
 5. **没有动的东西**：`maxIndexBytes` 仍在 `_options()` 里被 `numericOption(..., { maximum: 8192 })` 夹死，配置写大也无效；zone index 仍按 id 排序（作为全量列表够用，但没有相关性排序）。
-6. **zone index 改排序**（同轮第二刀）：`_renderZoneIndex` 从 `id` 字母序改成与 L0 同源的召回顺序——core 按 `presentCount` → 有效优先级 → 最近确认期 → `confirmedAt` → id，cache 按衰减档与新鲜度。于是 L0 指针行说的「其余 N 条」就是该文件头部之后那一段，读者不用在一个按字母排的大文件里再找。实测 core 段前 5 从字母序的 `build-it-step-by-step`、`experiment-criterion…`、`language-boundary…` 变成 `pattern-theory-of-self`、`not-an-experiment…`、`sandbox-permissions…`、`standing-your-ground…`、`user-likes-probing-questions`。顺带留一个已知点：被 `supersedes` 的 core 条目仍按 `presentCount` 排在第 5，没有无条件沉底（它们进不了 L0 的 4 个位置，因为同分时 `effectivePriority` ×0.25 更低）。
-7. **新增只读检索工具 `memory_search`（本轮第三刀）**：每回合自动扫描只在用户这句话的用词上做匹配，模型的追问、指代（「那之前呢」「那个约定」）扫不到。工具让模型在回答前按问题再查一次：参数 `query` + 可选 `zone` / `limit`，走 `store.scan` 同一套确定性匹配，返回至多 `maxSearchHits`（新配置，默认 5）条的 id、160 字摘要、path 与 present/open/age；正文仍由模型按 path 自己读。**只读**：不写记忆、不动 present/open、不刷新确认期。每次调用（含未命中）追加一条 trace `memory-search`（query/terms/hitIds），留痕失败不阻断查阅但会把错误带回输出。persona 加了一句「也可以随时用 memory_search 按问题主动检索」。
+6. **zone index 改排序**：`_renderZoneIndex` 从 `id` 字母序改成与 L0 同源的召回顺序——core 按 `presentCount` → 有效优先级 → 最近确认期 → `confirmedAt` → id，cache 按衰减档与新鲜度。于是 L0 指针行说的「其余 N 条」就是该文件头部之后那一段，读者不用在一个按字母排的大文件里再找。实测 core 段前 5 从字母序的 `build-it-step-by-step`、`experiment-criterion…`、`language-boundary…` 变成 `pattern-theory-of-self`、`not-an-experiment…`、`sandbox-permissions…`、`standing-your-ground…`、`user-likes-probing-questions`。顺带留一个已知点：被 `supersedes` 的 core 条目仍按 `presentCount` 排在第 5，没有无条件沉底（它们进不了 L0 的 4 个位置，因为同分时 `effectivePriority` ×0.25 更低）。
+7. **新增只读检索工具 `memory_search`**：每回合自动扫描只在用户这句话的用词上做匹配，模型的追问、指代（「那之前呢」「那个约定」）扫不到。工具让模型在回答前按问题再查一次：参数 `query` + 可选 `zone` / `limit`，走 `store.scan` 同一套确定性匹配，返回至多 `maxSearchHits`（新配置，默认 5）条的 id、160 字摘要、path 与 present/open/age；正文仍由模型按 path 自己读。**只读**：不写记忆、不动 present/open、不刷新确认期。每次调用（含未命中）追加一条 trace `memory-search`（query/terms/hitIds），留痕失败不阻断查阅但会把错误带回输出。persona 加了一句「也可以随时用 memory_search 按问题主动检索」。
 8. **测试**：101 tests / 100 pass / 0 fail / 1 skip。新增：L0 分区配额 + 指针行 + core 段按呈现次数优先；`selectL0Entries` 只在 core 内看呈现次数、cache 仍按新鲜度；写入与 `confirm` 落 `confirmedAt` 后顺序翻转（`Date` mock timers）；zone index 与 L0 分区同源排序（字母序会让位给使用次数/新鲜度）；`memory_search` 的命中/zone 过滤/预算/trace/只读不改计数。
 
-### 2026-12-02（清醒期 1，本轮：编号读法 + 主动交接）
+### 2026-12-02（编号读法 + 主动交接）
 
 1. **编号读法统一为 1 起算**：persona 原先写「wake=0 是第 1 期」，与代码冲突——`normalizeState` 要求 `wake ≥ 1`（写 0 直接 `MEMORY_STATE_INVALID`）、注入与收尾文案都按「第 ${wake} 次」写、`createDefaultState()` 初值也是 1。按用户确认，提示词改为「wake=1 是第 1 期，wake=N 是第 N 期」，时间锚点说明同步改为「清醒期即 state.json 的 wake」。代码与既有 `state.json` 不需要迁移。
 2. **新增 `memory_handoff`（零参数工具）**：模型可在收尾点主动请求交接。调用只置进程内 `forceHandoff`，读写记忆与编号都不动；下一个 pre-step 才注入那条一次性整理指令，`wake` 仍只在「写出最终标记 + 仍是 owner + 未归档」三者同时成立时由 `keeper.archive` 推进。硬闸：只对 `memory-assistant` 顶层会话注册、每会话一次（`forcedHandoffUsed`）、必须 owner（否则报错且不写 `pending/`）、工具零参数无副作用、主动路径**没有** `unverified` 兜底（超时只提示，编号不动，避免「调一次工具然后装死」白拿一期），之后补上标记仍按 `verified` 归档。配置项 `allowForcedHandoff`（默认 `true`）可整体关掉。
-3. **标记的前置条件写进提示词**：明确「收到插件注入的交接指令并完成整理后」才输出 `[[MEMORY-HANDOFF]]`，口头说「交接」「晚安」不算。此前两期（`session-13b1cd63`、`session-efcfb161`）都在末轮输出了标记，但一次注入都没发生，标记在 `guard.js` 的 `!state.injected` 处被静默丢弃——这是一次真实的静默失效，不是编号逻辑的 bug。
+3. **标记的前置条件写进提示词**：明确「收到插件注入的交接指令并完成整理后」才输出 `[[MEMORY-HANDOFF]]`，口头说「交接」「晚安」不算。此前有会话在末轮输出了标记，但一次注入都没发生，标记在 `guard.js` 的 `!state.injected` 处被静默丢弃——这是一次真实的静默失效，不是编号逻辑的 bug。
 4. **标记只看最后一行**：检测从 `text.includes(...)` 改为 `hasHandoffMarker()`——去掉尾随空行后，最后一行必须恰好等于 `[[MEMORY-HANDOFF]]`。这样收尾前可以先说一句人话（「晚安」「这一期就到这里」），标记本身仍是不会被误认的机器字符串；正文里引用标记、或标记之后又补一句，都不再触发归档。persona 与注入指令同步改成「先回答 → 再告别 → 最后落标记」。没有新增配置项。
 5. **测试**：88 tests / 87 pass / 0 fail / 1 skip，新增 7 项用例（6 项 `memory_handoff` + 1 项标记位置）。
 
-**本轮排查记下的量**：本机 `contextWindow = 1048576`（会话日志实测，不是此前记忆里写的 131072——那是 `conservativeReservedTokens`）；按默认参数触发点约 90 万 tokens，两期实测压力 181,080 与 254,637，远未到达。这条记在记忆里，不在代码里。
-
-### 2026-12-02 早前（清醒期 1）
+### 2026-12-02（早前：账本读数、三问、supersedes、宽窗口）
 
 1. **账本读数**：`memory-scan` 状态行追加「账本 写入N条 距上次K轮」；距上次写入 ≥3 轮且为 3 的倍数时附一句写入提醒。计数由 `onMemoryWrite` 钩子在写入成功后推进。注意：写入计数是进程内状态，重启 DSH 归零；轮次来自会话历史，会继续累计——同一行里「写入 0 条 / 距上次 21 轮」是正常的。
 2. **core 三问**：persona 提示词新增三问，全过才允许写 `core`，缺一写 `long-term`。
@@ -219,5 +230,5 @@ node --check tooling.js
 **已知未做**
 
 - 关窗不触发归档：`wake` 只在上下文压力达到触发点或模型显式请求交接时推进，普通关窗与重启都不算。
-- 主动交接路径已在真实客户端覆盖两次：2026-12-02 wake 1→2，2026-12-03 wake 2→3（npm `0.1.0` 安装版；`memory_handoff` → 注入 → 整理 → 标记 → 归档，`lastArchive.by` 均为上一会话）。仍未覆盖的是关窗、进程被杀这类中断路径。
+- 主动交接路径已在真实客户端覆盖两次（npm 安装版；`memory_handoff` → 注入 → 整理 → 标记 → 归档，`lastArchive.by` 均为上一会话）。仍未覆盖的是关窗、进程被杀这类中断路径。
 - guest 的「只写 `pending/`、不写正式记忆」是流程约定，不是代码锁——`isEligible` 只判 preset，不判租约身份。
