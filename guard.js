@@ -123,7 +123,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { buildRecallPresentation, normalizeRecallText } from './recall.js'
-import { canonicalToolPath, createHandoffTool, createMemoryWriteTool, installManagedWriteGuard } from './tooling.js'
+import { canonicalToolPath, createHandoffTool, createMemorySearchTool, createMemoryWriteTool, installManagedWriteGuard } from './tooling.js'
 
 /** 插件名（loader 诊断用）。 */
 export const name = 'memory-guard'
@@ -1032,6 +1032,10 @@ export function apply(ctx, config) {
   ctx.effect(() => ctx.tools.register(createMemoryWriteTool(ctx, isEligible, { onWrite: onMemoryWrite }), {
     when: ({ agent }) => isEligible(agent),
   }), 'memory-assistant: memory_write')
+  // 只读检索：模型可以在回答前按问题主动查一次，不依赖每回合的自动扫描。
+  ctx.effect(() => ctx.tools.register(createMemorySearchTool(ctx, isEligible), {
+    when: ({ agent }) => isEligible(agent),
+  }), 'memory-assistant: memory_search')
   ctx.effect(() => installManagedWriteGuard(ctx, isEligible), 'memory-assistant: managed-write-guard')
 
   /**

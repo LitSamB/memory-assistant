@@ -163,6 +163,71 @@ test('cache/core/long 合法写入自动生成正文、catalog、L0 与各 zone 
   assert.ok(l0.includes('long-term/long-entry.md'))
 })
 
+test('zone index 与 L0 分区同源：按召回顺序而不是 id 字母序', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-03T10:00:00.000Z') })
+  const env = await fixture(t, { maxCacheLines: 1 })
+  // cache：后写的更新鲜；字母序会给出 alpha 在前，正确顺序相反。
+  await env.store.writeEntry(env.agent, args('cache', 'alpha-entry'))
+  t.mock.timers.tick(60_000)
+  await env.store.writeEntry(env.agent, args('cache', 'zulu-entry'))
+  // core：字母序 alpha 在前，但 zulu 被命中两次，应排前面。
+  await env.store.writeEntry(env.agent, args('core', 'alpha-quiet'))
+  await env.store.writeEntry(env.agent, args('core', 'zulu-loud'))
+  for (let index = 0; index < 2; index += 1) {
+    await env.store.markInjected(env.agent, `scan-${index}`, ['zulu-loud'])
+  }
+  // markInjected 不重写索引，用一次受管写入触发 core 侧重排。
+  await env.store.writeEntry(env.agent, { ...args('core', 'alpha-quiet') })
+
+  const paths = text => text.split('\n').filter(line => line.includes(' | ')).map(line => line.split(' | ').pop().trim())
+  assert.deepEqual(paths(await env.read('cache/index.md')), ['cache/zulu-entry.md', 'cache/alpha-entry.md'])
+  assert.deepEqual(paths(await env.read('core/index.md')), ['core/zulu-loud.md', 'core/alpha-quiet.md'])
+
+  const cacheSection = (await env.read('recall/L0.md')).split(/^## /m).find(section => section.startsWith('cache ·'))
+  assert.ok(cacheSection.includes('cache/zulu-entry.md'))
+  assert.ok(!cacheSection.includes('cache/alpha-entry.md'))
+})
+
+test('search 只读检索：命中、zone 过滤、预算、留痕，且不改计数与修订', async t => {
+  const env = await fixture(t, { maxSearchHits: 2 })
+  await env.store.writeEntry(env.agent, { ...args('cache', 'search-a'), trigger: '季度复盘', aliases: ['季度复盘'] })
+  await env.store.writeEntry(env.agent, { ...args('core', 'search-b'), trigger: '季度复盘', aliases: ['季度复盘'], evidenceType: 'user-explicit', evidence: '用户明确说明' })
+  await env.store.writeEntry(env.agent, { ...args('long', 'search-c'), trigger: '无关条目', aliases: ['无关词'] })
+  const snapshot = async () => (await env.catalog()).entries
+    .map(entry => [entry.id, entry.revision, entry.presentCount, entry.openCount])
+  const before = await snapshot()
+
+  const both = await env.store.search(env.agent, { query: '季度复盘' })
+  assert.equal(both.hits.length, 2)
+  assert.deepEqual(both.hits.map(hit => hit.id).sort(), ['search-a', 'search-b'])
+  for (const hit of both.hits) {
+    assert.ok(hit.summary.length > 0 && hit.path.startsWith(`${hit.zone === 'long' ? 'long-term' : hit.zone}/`))
+    assert.equal(typeof hit.present, 'number')
+  }
+
+  const scoped = await env.store.search(env.agent, { query: '季度复盘', zone: 'core', limit: 1 })
+  assert.deepEqual(scoped.hits.map(hit => hit.id), ['search-b'])
+  assert.equal(scoped.zone, 'core')
+
+  // 预算：maxSearchHits=2 时 limit 也不能突破上限。
+  const capped = await env.store.search(env.agent, { query: '季度复盘', limit: 9 })
+  assert.equal(capped.hits.length, 2)
+
+  const empty = await env.store.search(env.agent, { query: '完全无关的词' })
+  assert.deepEqual(empty.hits, [])
+
+  const searches = (await env.traces()).filter(record => record.type === 'memory-search')
+  assert.equal(searches.length, 4)
+  assert.deepEqual(searches[0].hitIds.slice().sort(), ['search-a', 'search-b'])
+  assert.deepEqual(searches[3].hitIds, [])
+  assert.equal(searches[0].query, '季度复盘')
+
+  // 只读：不写记忆、不动 present/open、不推进修订。
+  assert.deepEqual(await snapshot(), before)
+  await assert.rejects(env.store.search(env.agent, { query: '   ' }), { code: 'MEMORY_BAD_ARGUMENT' })
+  await assert.rejects(env.store.search(env.agent, { query: '季度复盘', zone: 'nope' }), { code: 'MEMORY_BAD_ARGUMENT' })
+})
+
 test('已有 id 更新保留 created/present/open，刷新 lastConfirmedWake 并 revision+1', async t => {
   const env = await fixture(t)
   await env.store.writeEntry(env.agent, args('cache', 'stable-id'))

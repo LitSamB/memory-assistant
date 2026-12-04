@@ -22,6 +22,8 @@ const SAFE_ID = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/
 const PERIOD_SECTION = /^\s*第\s*[0-9一二三四五六七八九十百]+\s*期/
 const DEFAULT_TRACE_MAX_BYTES = 10 * 1024 * 1024
 const DEFAULT_TRACE_RETAIN_BYTES = 8 * 1024 * 1024
+/** memory_search 每条命中在工具输出里最多带多少字摘要。 */
+const SEARCH_SUMMARY_CHARS = 160
 
 export class MemoryStoreError extends Error {
   constructor(message, code, options = {}) {
@@ -116,7 +118,7 @@ export class MemoryStore extends Service {
   _options() {
     const source = this.config
     const options = { ...DEFAULT_RECALL_OPTIONS }
-    for (const key of ['maxIndexLines', 'maxIndexBytes', 'maxCoreLines', 'maxLongLines', 'maxCacheLines', 'maxHits', 'maxActions', 'maxInjectChars', 'protectedAge', 'expireAge']) {
+    for (const key of ['maxIndexLines', 'maxIndexBytes', 'maxCoreLines', 'maxLongLines', 'maxCacheLines', 'maxHits', 'maxSearchHits', 'maxActions', 'maxInjectChars', 'protectedAge', 'expireAge']) {
       if (typeof source[key] === 'number' && Number.isFinite(source[key]) && source[key] >= 0) {
         options[key] = Math.floor(source[key])
       }
@@ -128,6 +130,8 @@ export class MemoryStore extends Service {
     options.maxCoreLines = numericOption(options.maxCoreLines, 4, { maximum: 200 })
     options.maxLongLines = numericOption(options.maxLongLines, 1, { maximum: 200 })
     options.maxCacheLines = numericOption(options.maxCacheLines, 12, { maximum: 200 })
+    // 模型主动检索（memory_search）一轮能拿回几条；比每回合自动注入的 maxHits 宽一点。
+    options.maxSearchHits = numericOption(options.maxSearchHits, 5, { minimum: 1, maximum: 20 })
     options.protectedAge = numericOption(options.protectedAge, 1)
     options.expireAge = numericOption(options.expireAge, 5)
     // 期志（long-term/period-log）的硬窗口：正文里最多允许几段「第 N 期」。
@@ -440,12 +444,21 @@ export class MemoryStore extends Service {
     return lines.join('')
   }
 
-  _renderZoneIndex(catalog, zone) {
-    const entries = catalog.entries
-      .filter(entry => entry.zone === zone && activeEntry(entry))
-      .sort((a, b) => a.id.localeCompare(b.id))
-    const lines = [`# ${ZONE_DIRS[zone]} 记忆索引`, '']
-    for (const entry of entries) {
+  /**
+   * zone index 是 L0 指针背后的全量表：顺序与 L0 的分区顺序完全一致
+   * （core 按使用次数，cache 按衰减/新鲜度），所以 L0 里「其余 N 条」看到的
+   * 正是本文件开头那几条之后的部分，而不是另一套排序。
+   */
+  _renderZoneIndex(catalog, zone, currentWake) {
+    const dir = ZONE_DIRS[zone]
+    const candidates = catalog.entries.filter(entry => entry.zone === zone && activeEntry(entry))
+    const selected = selectL0Entries(candidates, {
+      ...this._options(),
+      currentWake,
+      maxIndexLines: Math.max(candidates.length, 1),
+    })
+    const lines = [`# ${dir} 记忆索引（按召回顺序：常被命中的、新鲜的在前）`, '']
+    for (const entry of selected) {
       lines.push(`${oneLine(entry.trigger)} | ${oneLine(entry.summary)} | ${entry.path}`)
     }
     return `${lines.join('\n')}\n`
@@ -454,7 +467,7 @@ export class MemoryStore extends Service {
   _indexChanges(catalog, zone, currentWake) {
     return [
       { path: L0_PATH, text: this._renderL0(catalog, currentWake) },
-      { path: `${ZONE_DIRS[zone]}/index.md`, text: this._renderZoneIndex(catalog, zone) },
+      { path: `${ZONE_DIRS[zone]}/index.md`, text: this._renderZoneIndex(catalog, zone, currentWake) },
     ]
   }
 
@@ -579,6 +592,71 @@ export class MemoryStore extends Service {
       // 消息与实际呈现 id 在同一配置、同一次预算截断中生成。
       const presentation = buildRecallPresentation(result, { ...this._options(), includeAllActions })
       return { ...result, ...presentation }
+    })
+  }
+
+  /**
+   * 只读检索：模型在回答前按问题主动查一次记忆，不再只依赖每回合的自动扫描。
+   * 确定性匹配（不调模型），不写记忆、不动 present/open 计数——结果只是候选，
+   * 正文由调用方按 path 自己读。每次调用（含未命中）都追加一条 trace。
+   */
+  async search(agent, { query, zone, limit } = {}) {
+    const text = typeof query === 'string' ? query.trim() : ''
+    if (text === '') throw new MemoryStoreError('query 必须是非空字符串', 'MEMORY_BAD_ARGUMENT')
+    if (zone !== undefined && zone !== null && !Object.hasOwn(ZONE_DIRS, zone)) {
+      throw new MemoryStoreError('zone 必须是 cache、core 或 long', 'MEMORY_BAD_ARGUMENT')
+    }
+    return this._enqueue(async () => {
+      const currentWake = await this._currentWake(agent)
+      const snapshot = await this._readCatalog(agent, { persist: false })
+      const options = this._options()
+      const capped = typeof limit === 'number' && Number.isFinite(limit) && limit > 0
+        ? Math.min(Math.floor(limit), options.maxSearchHits)
+        : options.maxSearchHits
+      const entries = zone === undefined || zone === null
+        ? snapshot.catalog.entries
+        : snapshot.catalog.entries.filter(entry => entry.zone === zone)
+      const matched = matchRecallEntries(entries, text, { ...options, currentWake, maxHits: capped })
+      if (!isRecord(matched) || !Array.isArray(matched.hits) || !Array.isArray(matched.terms)) {
+        throw new TypeError('matchRecallEntries 返回结构无效')
+      }
+      const hits = matched.hits.map(hit => ({
+        id: hit.id,
+        zone: hit.zone,
+        summary: oneLine(hit.summary).slice(0, SEARCH_SUMMARY_CHARS),
+        path: hit.path,
+        score: hit.score,
+        present: hit.presentCount,
+        open: hit.openCount,
+        age: hit.age,
+        ...(hit.supersededBy === undefined ? {} : { supersededBy: hit.supersededBy }),
+      }))
+      let traceError
+      try {
+        await this._appendJsonl(agent, {
+          type: 'memory-search',
+          time: new Date().toISOString(),
+          sessionId: sessionIdOf(agent),
+          query: text,
+          zone: zone ?? null,
+          wake: currentWake,
+          indexRevision: snapshot.catalog.indexRevision,
+          terms: matched.terms,
+          hitIds: hits.map(hit => hit.id),
+          status: 'ok',
+        })
+      } catch (error) {
+        // 留痕失败不妨碍这次查阅，但要把失败交给调用方，不能静默。
+        traceError = errorText(error)
+      }
+      return {
+        query: text,
+        zone: zone ?? null,
+        wake: currentWake,
+        terms: matched.terms,
+        hits,
+        ...(traceError === undefined ? {} : { traceError }),
+      }
     })
   }
 
@@ -854,7 +932,7 @@ export class MemoryStore extends Service {
         { path, text: this._rewriteMetadata(body.content, entry) },
         { path: CATALOG_PATH, text: this._catalogText(catalog) },
         ...this._indexChanges(catalog, zone, currentWake),
-        { path: `${ZONE_DIRS[existing.zone]}/index.md`, text: this._renderZoneIndex(catalog, existing.zone) },
+        { path: `${ZONE_DIRS[existing.zone]}/index.md`, text: this._renderZoneIndex(catalog, existing.zone, currentWake) },
       ]
       await this._commit(agent, changes, new Map([[CATALOG_PATH, snapshot]]))
       try {

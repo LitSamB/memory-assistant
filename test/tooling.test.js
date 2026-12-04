@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 
 import {
   canonicalToolPath,
+  createMemorySearchTool,
   createMemoryWriteTool,
   installManagedWriteGuard,
   managedWriteDenial,
@@ -239,6 +240,39 @@ test('memory_write execute 省略 action 时写入，并拒绝所有非 write/co
   }
   assert.equal(calls.write.length, 1)
   assert.equal(calls.confirm.length, 0)
+})
+
+test('memory_search 只读路由、schema 合法、非目标会话拒绝，空命中也有提示', async () => {
+  const { ctx, agent, other } = fixture()
+  const searches = []
+  ctx.memoryStore.search = async (_agent, args) => {
+    searches.push(args)
+    return { query: args.query, zone: args.zone ?? null, wake: 2, terms: ['旧事'], hits: [] }
+  }
+  const tool = createMemorySearchTool(ctx, candidate => candidate?.id === 'eligible')
+  assert.equal(tool.name, 'memory_search')
+  assert.deepEqual(tool.parameters.required, ['query'])
+  assert.equal(tool.parameters.additionalProperties, false)
+  assertHostSchemaSubset(tool.parameters, 'parameters')
+  assertHostSchemaSubset(tool.output.schema, 'output.schema')
+
+  const value = await tool.execute({ query: '旧事' }, { agent })
+  assert.deepEqual(searches, [{ query: '旧事', zone: undefined, limit: undefined }])
+  const rendered = tool.output.render({}, value)
+  assert.equal(rendered.length, 1)
+  assert.equal(rendered[0].type, 'text')
+  assert.match(rendered[0].text, /未命中/)
+
+  const withHit = tool.output.render({}, {
+    query: '旧事',
+    wake: 2,
+    hits: [{ id: 'a', zone: 'core', summary: '摘要', path: 'core/a.md', score: 4, present: 1, open: 0, age: 1, supersededBy: 'b' }],
+  })
+  assert.match(withHit[0].text, /core\/a\.md/)
+  assert.match(withHit[0].text, /supersededBy=b/)
+
+  await assert.rejects(tool.execute({ query: '旧事' }, { agent: other }), /仅在 Memory Assistant/)
+  assert.equal(searches.length, 1)
 })
 
 test('memory_write output.render 不额外调用模型，只渲染机器结果', async () => {

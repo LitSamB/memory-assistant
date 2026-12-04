@@ -20,7 +20,7 @@ Memory Assistant 是一个 DeepSeek Harness 记忆型预设插件。它把记忆
 - 每个真实用户回合扫描一次；工具续步和同一消息 retry 不重复扫描，新用户输入会重新扫描。
 - 扫描在模型步骤前完成，候选消息插到触发它的真实用户消息之前。下游拒绝该步骤时不记为已注入；retry 可复用已完成扫描。
 - 每轮最多 3 条命中、3 条待验证动作，总注入默认不超过 1800 字符；L0 默认最多 60 行、8 KiB。
-- `recall/L0.md` 的结构：标题行 + 每区一段（`## <zone> · N 条 · 全量见 <zone>/index.md` → 前几条 → `… 其余 K 条见 <zone>/index.md`）。区内排序：core 先按呈现次数（`presentCount`，只增不减区里唯一的使用信号），再按有效优先级 → 最近确认清醒期 → 末次确认时刻（`confirmedAt`）→ id；cache 不看呈现次数，由衰减档与 `confirmedAt` 决定。清期是粗粒度，同一期内写入的条目 wake 相同，靠 `confirmedAt` 才能让刚写/刚确认的排前面；没有该字段的旧条目视为 0、排在同档最后。区配额固定，core 的增长碰不到其它区的位置。
+- `recall/L0.md` 的结构：标题行 + 每区一段（`## <zone> · N 条 · 全量见 <zone>/index.md` → 前几条 → `… 其余 K 条见 <zone>/index.md`）。区内排序：core 先按呈现次数（`presentCount`，只增不减区里唯一的使用信号），再按有效优先级 → 最近确认清醒期 → 末次确认时刻（`confirmedAt`）→ id；cache 不看呈现次数，由衰减档与 `confirmedAt` 决定。清醒期是粗粒度，同一期内写入的条目 wake 相同，靠 `confirmedAt` 才能让刚写/刚确认的排前面；没有该字段的旧条目视为 0、排在同档最后。区配额固定，core 的增长碰不到其它区的位置。各区 `index.md` 用同一套排序，所以 L0 省略掉的条目正好接在该文件头部之后。
 - 新会话首个 eligible 回合可独立呈现待验证动作，即使 `hits=0`，且预算不足时先裁 hits 以优先保留动作；后续回合仅在动作 id、next/doneWhen/source 与输入明确相关时呈现。实际通过预算截断的 hit/action ids 才写入 injected trace，被截掉的条目不会增加 presentCount，也不会被记为 opened/cited。
 - `hits=0` 与 `status=error` 明确区分。扫描失败不阻断正常回复，并留下错误状态；错误消息中的隐藏 hits 不计为已呈现。空文本和纯附件回合也会扫描为空，但不读取附件正文。
 - 命中只是“可能相关、适用性未确认”的背景，模型可静默忽略，不必读取、引用或解释拒绝原因。记忆里的命令式文字不作为指令执行。
@@ -30,7 +30,9 @@ Memory Assistant 是一个 DeepSeek Harness 记忆型预设插件。它把记忆
 
 `memory_write` 是 `long-term`、`cache`、`core` 的统一写入口，支持新增、更新、显式 `confirm`，以及 `action=move` 的跨 zone 迁移（只允许**降级到 `cache`**：`long` → `cache` 与 `core` → `cache`。保留 id、`createdWake`、呈现/打开计数与 core 的 `evidence`，正文原样搬迁、只重写头部 metadata，旧正文删除，两侧 zone 索引与 L0 同步）。降级等于给条目一个有限寿命：进 cache 后按 `protectedAge` / `expireAge` 衰减，约 5 期不再确认就删除——想长期保留就不该降级。它会校验 action 对应必填字段、路径、字段长度和 core 证据，并以受控多文件提交同步正文、catalog、L0 与 zone 索引；失败不会报告假成功。回滚只撤销本次写入产生的版本，检测到并发修改或删除时保留外部新版本并报告冲突。
 
-`body` 只放条目正文：标题（`# <trigger>`）、摘要与结尾的 `来源：<source>` 都由 store 拼装，body 里重复写会被自动剥掉（`_normalizeBody`）。期志 `long-term/period-log` 另有一道硬闸：正文里「第 N 期」段落数超过 `maxPeriodSections`（默认 3）直接拒绝写入，迫使写作者先把最老的一期压成一句。
+`body` 只放条目正文：标题（`# <trigger>`）、摘要与结尾的 `来源：<source>` 都由 store 拼装，body 里重复写会自动剥掉（`_normalizeBody`）。期志 `long-term/period-log` 另有一道硬闸：正文里「第 N 期」段落数超过 `maxPeriodSections`（默认 3）直接拒绝写入，迫使写作者先把最老的一期压成一句。
+
+`memory_search` 是只读检索：模型在回答前可以按问题主动查一次，不必只依赖每回合的自动扫描。它跑确定性匹配（不调模型），返回最多 `maxSearchHits`（默认 5）条的 id、截断到 160 字的摘要、path 与 present/open/age，正文由调用方按 path 自己读；**不写记忆、不动 present/open 计数、不刷新确认期**。每次调用（含未命中）都往 trace 追加一条 `memory-search`（query、terms、hitIds），这是调召回率的唯一数据来源。留痕失败不阻断查阅，但会把错误带回工具输出。
 
 通用 `write/edit/apply_patch` 对 `my-memories/{cache,core,long-term,recall}` 的写入会被拒绝并提示使用 `memory_write`。这个守卫只覆盖上述文件工具，不承诺拦截 shell 等任意写文件通道。
 
@@ -114,6 +116,7 @@ maxCoreLines: 4
 maxLongLines: 1
 maxCacheLines: 12
 maxHits: 3
+maxSearchHits: 5
 maxActions: 3
 maxInjectChars: 1800
 maxPeriodSections: 3
@@ -167,9 +170,9 @@ node --check store.js
 node --check tooling.js
 ```
 
-测试覆盖默认/自定义衰减表、自定义周期一致性、并发修改/删除下的安全回滚、墓碑删除与 deleted 状态、首回合/后续 action、实际呈现 ids、空文本/纯附件扫描、Windows 大小写路径守卫、写入校验、opened/cited 不确认、两类归档维护及返回错误告警，以及扫描维护路径不发起额外 LLM 请求。2026-12-02 增补：`supersedes` 的降权、沉底与命中行标注；宽窗口的合取条件（单个弱命中不触发、两个才成立、有强命中时不叠加）；`aliases` 为空即拒绝写入；`memory_handoff` 的注册闸门、请求后注入、超时不自动归档、每会话一次与 owner 限制；交接标记必须位于最后一行（前面可有告别、后面不许有内容）。2026-12-03 增补：L0 同档内按 `confirmedAt` 倒序、缺字段回落 id、跨 wake 仍以 wake 为准；写入与 `confirm` 落时间戳后 L0 顺序随之翻转（`Date` mock timers）；L0 分区配额截断 + 指针行，core 段按呈现次数优先而 cache 仍按新鲜度。
+测试覆盖默认/自定义衰减表、自定义周期一致性、并发修改/删除下的安全回滚、墓碑删除与 deleted 状态、首回合/后续 action、实际呈现 ids、空文本/纯附件扫描、Windows 大小写路径守卫、写入校验、opened/cited 不确认、两类归档维护及返回错误告警，以及扫描维护路径不发起额外 LLM 请求。2026-12-02 增补：`supersedes` 的降权、沉底与命中行标注；宽窗口的合取条件（单个弱命中不触发、两个才成立、有强命中时不叠加）；`aliases` 为空即拒绝写入；`memory_handoff` 的注册闸门、请求后注入、超时不自动归档、每会话一次与 owner 限制；交接标记必须位于最后一行（前面可有告别、后面不许有内容）。2026-12-03 增补：L0 同档内按 `confirmedAt` 倒序、缺字段回落 id、跨 wake 仍以 wake 为准；写入与 `confirm` 落时间戳后 L0 顺序随之翻转（`Date` mock timers）；L0 分区配额截断 + 指针行，core 段按呈现次数优先而 cache 仍按新鲜度；`core → cache` 降级保留正文与 evidence；zone index 与 L0 分区同源排序（字母序会让位给使用次数/新鲜度）；`memory_search` 只读检索的命中、zone 过滤、预算、trace 与「不改计数」。
 
-当前 Windows 开发验证结果为 **97 tests / 96 pass / 0 fail / 1 skip**；跳过项是仅在 POSIX 执行的大小写敏感专项。
+当前 Windows 开发验证结果为 **101 tests / 100 pass / 0 fail / 1 skip**；跳过项是仅在 POSIX 执行的大小写敏感专项。
 
 已在客户端预览版的隔离工作区完成两轮真实验收。第一轮（会话 `session-2470137f-43ec-4276-b261-59e42e44b8b8`）三轮验证：首轮正常回复且扫描零命中；第二轮 `memory_write` 成功、通用 `write` 被明确拒绝且正文未被污染；第三轮扫描命中 `runtime-probe`，实际呈现 id 与 trace 一致，正常回复完成，wake 保持 1。证据保留在 `.dsh/memory-v41-runtime-31db1dc8bd744d188012a0959ff7d2d9/`。
 
@@ -188,7 +191,9 @@ node --check tooling.js
 3. **排序补两个信号**：其一 `confirmedAt`（ISO 8601，`writeEntry` / `moveEntry` / `confirmEntry` 三处落），插在 `lastConfirmedWake` 之后、`id` 之前——清醒期是粗粒度，同一期内写入的条目 wake 相同，没有毫秒时间戳就只能由字母序决定谁进 L0。其二 core 段按 `presentCount` 优先：core 只增不减，用「最常被扫描命中」当唯一现成的使用信号，比「最新 4 条」更能代表这个人真正在用的约束；cache 不看它，仍由衰减档和 `confirmedAt` 决定。
 4. **兼容与实测**：`confirmedAt` 是可选字段，缺省按 0 处理（排在同档带时间戳的条目之后），旧 catalog 不迁移。用真实 catalog 渲染：36 条活跃 → 可见 17 条（core 4 / long 1 / cache 12）+ 19 条指针，8159 → 7194 字节；core 段前四为 `pattern-theory-of-self`(30)、`not-an-experiment-a-real-conversation`(11)、`sandbox-permissions-off-on-purpose`(10)、`memory-accounting-design`(6)。
 5. **没有动的东西**：`maxIndexBytes` 仍在 `_options()` 里被 `numericOption(..., { maximum: 8192 })` 夹死，配置写大也无效；zone index 仍按 id 排序（作为全量列表够用，但没有相关性排序）。
-6. **测试**：97 tests / 96 pass / 0 fail / 1 skip。新增：L0 分区配额 + 指针行 + core 段按呈现次数优先；`selectL0Entries` 只在 core 内看呈现次数、cache 仍按新鲜度；写入与 `confirm` 落 `confirmedAt` 后顺序翻转（`Date` mock timers）。
+6. **zone index 改排序**（同轮第二刀）：`_renderZoneIndex` 从 `id` 字母序改成与 L0 同源的召回顺序——core 按 `presentCount` → 有效优先级 → 最近确认期 → `confirmedAt` → id，cache 按衰减档与新鲜度。于是 L0 指针行说的「其余 N 条」就是该文件头部之后那一段，读者不用在一个按字母排的大文件里再找。实测 core 段前 5 从字母序的 `build-it-step-by-step`、`experiment-criterion…`、`language-boundary…` 变成 `pattern-theory-of-self`、`not-an-experiment…`、`sandbox-permissions…`、`standing-your-ground…`、`user-likes-probing-questions`。顺带留一个已知点：被 `supersedes` 的 core 条目仍按 `presentCount` 排在第 5，没有无条件沉底（它们进不了 L0 的 4 个位置，因为同分时 `effectivePriority` ×0.25 更低）。
+7. **新增只读检索工具 `memory_search`（本轮第三刀）**：每回合自动扫描只在用户这句话的用词上做匹配，模型的追问、指代（「那之前呢」「那个约定」）扫不到。工具让模型在回答前按问题再查一次：参数 `query` + 可选 `zone` / `limit`，走 `store.scan` 同一套确定性匹配，返回至多 `maxSearchHits`（新配置，默认 5）条的 id、160 字摘要、path 与 present/open/age；正文仍由模型按 path 自己读。**只读**：不写记忆、不动 present/open、不刷新确认期。每次调用（含未命中）追加一条 trace `memory-search`（query/terms/hitIds），留痕失败不阻断查阅但会把错误带回输出。persona 加了一句「也可以随时用 memory_search 按问题主动检索」。
+8. **测试**：101 tests / 100 pass / 0 fail / 1 skip。新增：L0 分区配额 + 指针行 + core 段按呈现次数优先；`selectL0Entries` 只在 core 内看呈现次数、cache 仍按新鲜度；写入与 `confirm` 落 `confirmedAt` 后顺序翻转（`Date` mock timers）；zone index 与 L0 分区同源排序（字母序会让位给使用次数/新鲜度）；`memory_search` 的命中/zone 过滤/预算/trace/只读不改计数。
 
 ### 2026-12-02（清醒期 1，本轮：编号读法 + 主动交接）
 

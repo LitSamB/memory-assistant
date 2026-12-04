@@ -100,6 +100,80 @@ export function createHandoffTool(isEligible, hooks = {}) {
   }
 }
 
+/** 仅 Memory Assistant 会话可见的只读检索工具：回答前按问题主动查一次记忆。 */
+export function createMemorySearchTool(ctx, isEligible) {
+  const renderHit = hit => {
+    const mark = hit.supersededBy === undefined ? '' : ` supersededBy=${hit.supersededBy}`
+    return `- [${hit.zone}] ${hit.summary}（present=${hit.present} open=${hit.open} age=${hit.age}${mark}）→ ${hit.path}`
+  }
+  return {
+    name: 'memory_search',
+    description: 'Look up long-term memory on demand while answering: a deterministic keyword search over triggers and aliases, returning at most a few entries with id, summary, path and usage counts. Read the file at path for the full text. Read-only — it never writes memory, never confirms, and does not change present/open counts. Use it when the question involves earlier sessions, standing agreements, or a reference like 上次/以前/上一期; the per-turn scan only covers this turn\'s own words.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Terms to look up; Chinese and English both work. Prefer the words the user used.' },
+        zone: { type: 'string', enum: ['cache', 'core', 'long'], description: 'Optional: restrict the search to one zone.' },
+        limit: { type: 'integer', description: 'Optional result cap; the configured maxSearchHits still applies.' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          zone: { type: 'string', enum: ['cache', 'core', 'long'] },
+          wake: { type: 'integer' },
+          terms: { type: 'array', items: { type: 'string' } },
+          hits: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                zone: { type: 'string' },
+                summary: { type: 'string' },
+                path: { type: 'string' },
+                score: { type: 'integer' },
+                present: { type: 'integer' },
+                open: { type: 'integer' },
+                age: { type: 'integer' },
+                supersededBy: { type: 'string' },
+              },
+              required: ['id', 'zone', 'path', 'summary'],
+              additionalProperties: false,
+            },
+          },
+          traceError: { type: 'string' },
+        },
+        required: ['query', 'hits'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => {
+        const lines = []
+        if (!Array.isArray(value.hits) || value.hits.length === 0) {
+          lines.push(`未命中：「${value.query}」没有匹配条目（已留痕）。可换关键词，或直接读 recall/L0.md 看索引。`)
+        } else {
+          lines.push(`命中 ${value.hits.length} 条（清醒期 ${value.wake ?? '?'}）：`)
+          for (const hit of value.hits) lines.push(renderHit(hit))
+          lines.push('正文按 path 读；要长期留用就用 memory_write confirm（只读检索本身不刷新确认期）。')
+        }
+        if (typeof value.traceError === 'string' && value.traceError !== '') {
+          lines.push(`（留痕失败：${value.traceError}）`)
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute(args, exec) {
+      const agent = exec.agent
+      if (!isEligible(agent)) throw new Error('memory_search 仅在 Memory Assistant 顶层会话中可用')
+      return ctx.memoryStore.search(agent, { query: args.query, zone: args.zone, limit: args.limit })
+    },
+  }
+}
+
 /** 仅 Memory Assistant 会话可见的受控写入/确认工具。 */
 export function createMemoryWriteTool(ctx, isEligible, hooks = {}) {
   const notify = (agent, payload) => {
