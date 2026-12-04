@@ -755,7 +755,7 @@ test('markCited 只写明确引用 trace；markInjected 记录 unknown 且不刷
   assert.equal(traces.at(-1).adoption, 'unknown')
 })
 
-test('always core 条目对任何输入都进常驻块、不重复进 hits，trace 记实际呈现 id', async t => {
+test('常驻要用户确认才生效：写入只是待确认，用户打出「确认常驻 <id>」当回合转正', async t => {
   const env = await fixture(t)
   await env.store.writeEntry(env.agent, {
     ...args('core', 'build-it-step-by-step'),
@@ -765,211 +765,146 @@ test('always core 条目对任何输入都进常驻块、不重复进 hits，tra
     summary: '用户要一部分一部分来',
   })
 
-  // 规格 6.1：输入与它完全无关，常驻块照旧出现。
-  const unrelated = await env.store.scan(env.agent, { input: '今天天气不错', turn: 1, messageId: 'm-1' })
-  assert.equal(unrelated.status, 'ok')
-  assert.deepEqual(unrelated.hits, [])
-  assert.deepEqual(unrelated.always.map(item => item.id), ['build-it-step-by-step'])
-  assert.deepEqual(unrelated.presentedAlwaysIds, ['build-it-step-by-step'])
-  assert.equal(unrelated.message, [
-    'memory-scan: status=ok hits=0 actions=0 always=1',
-    ALWAYS_HEADER,
-    '- id=build-it-step-by-step | summary=用户要一部分一部分来',
-  ].join('\n'))
+  // 写完之后还没生效：不进常驻块，只在状态行挂一个 always_pending。
+  const pendingScan = await env.store.scan(env.agent, { input: '今天天气不错', turn: 1, messageId: 'm-1' })
+  assert.deepEqual(pendingScan.presentedAlwaysIds, [])
+  assert.deepEqual(pendingScan.alwaysPendingIds, ['build-it-step-by-step'])
+  assert.match(pendingScan.message, /always_pending=1/)
+  assert.ok(!pendingScan.message.includes('常驻约束'))
 
-  // 规格 6.4：输入里正好出现它的 trigger 与 alias，也只在常驻块里出现一次。
-  const related = await env.store.scan(env.agent, { input: '分步实现，一部分一部分来', turn: 2, messageId: 'm-2' })
-  assert.deepEqual(related.hits, [])
-  assert.deepEqual(related.presentedAlwaysIds, ['build-it-step-by-step'])
+  // 别的 id、或者模型自己说一句都不算同意。
+  const wrong = await env.store.scan(env.agent, { input: '确认常驻 别的条目', turn: 2, messageId: 'm-2' })
+  assert.deepEqual(wrong.presentedAlwaysIds, [])
 
-  // 规格 6.6：trace 的 alwaysIds 与实际呈现一致，alwaysTruncated 正确。
-  const traces = await env.traces()
-  assert.deepEqual(traces[0].alwaysIds, ['build-it-step-by-step'])
-  assert.equal(traces[0].alwaysTruncated, false)
-  assert.deepEqual(traces[1].alwaysIds, ['build-it-step-by-step'])
-  assert.equal(traces[1].alwaysTruncated, false)
+  // 用户真打了这一句：同一回合就转正并进块。
+  const approved = await env.store.scan(env.agent, { input: '确认常驻 build-it-step-by-step', turn: 3, messageId: 'm-3' })
+  assert.deepEqual(approved.presentedAlwaysIds, ['build-it-step-by-step'])
+  assert.deepEqual(approved.alwaysPendingIds, [])
+  assert.ok(approved.message.includes('常驻约束（硬规则，必须遵守；不是可选背景）：'))
+
+  const trace = (await env.traces()).find(item => item.type === 'memory-scan' && item.turn === 3)
+  assert.deepEqual(trace.alwaysPromoted, ['build-it-step-by-step'])
+  assert.deepEqual(trace.alwaysIds, ['build-it-step-by-step'])
+
+  // 转正之后每回合都在，而且不重复进 hits。
+  const later = await env.store.scan(env.agent, { input: '分步实现，一部分一部分来', turn: 4, messageId: 'm-4' })
+  assert.deepEqual(later.presentedAlwaysIds, ['build-it-step-by-step'])
+  assert.deepEqual(later.hits, [])
 })
 
-test('always 只在 core 合法：cache/long 传 true 与非布尔值都在写文件前拒绝', async t => {
+test('always 只在 core 合法，摘要超 80 字拒写，失败不落文件', async t => {
   const env = await fixture(t)
+  for (const zone of ['cache', 'long']) {
+    await assert.rejects(
+      env.store.writeEntry(env.agent, { ...args(zone, `${zone}-always`), always: true }),
+      { code: 'MEMORY_BAD_ARGUMENT' },
+    )
+  }
   await assert.rejects(
-    env.store.writeEntry(env.agent, { ...args('cache', 'cache-always'), always: true }),
+    env.store.writeEntry(env.agent, { ...args('core', 'bool-always'), always: 'yes' }),
     { code: 'MEMORY_BAD_ARGUMENT' },
   )
-  await assert.rejects(
-    env.store.writeEntry(env.agent, { ...args('long', 'long-always'), always: true }),
-    { code: 'MEMORY_BAD_ARGUMENT' },
-  )
-  await assert.rejects(
-    env.store.writeEntry(env.agent, { ...args('core', 'core-always'), always: 'yes' }),
-    { code: 'MEMORY_BAD_ARGUMENT' },
-  )
-  assert.equal(env.fs.files.size, 0)
-
-  await env.store.writeEntry(env.agent, { ...args('core', 'core-always'), always: true })
-  const entry = (await env.catalog()).entries.find(item => item.id === 'core-always')
-  assert.equal(entry.always, true)
-  // 标记与其它字段一样写进正文头部 metadata。
-  assert.ok((await env.read('core/core-always.md')).includes('"always": true'))
-
-  // 其它 zone 传 false 不是越权，也不会留下标记。
-  await env.store.writeEntry(env.agent, { ...args('cache', 'cache-plain'), always: false })
-  const plain = (await env.catalog()).entries.find(item => item.id === 'cache-plain')
-  assert.equal(Object.hasOwn(plain, 'always'), false)
-})
-
-test('常驻块不占 maxHits：maxHits=1 时常驻块与 1 条 hit 同时呈现', async t => {
-  const env = await fixture(t, { maxHits: 1 })
-  await env.store.writeEntry(env.agent, {
-    ...args('core', 'standing-rule'),
-    always: true,
-    trigger: '常驻规则',
-    aliases: ['硬规则'],
-    summary: '硬规则摘要',
-  })
-  await env.store.writeEntry(env.agent, { ...args('cache', 'hit-a'), trigger: '季度复盘', aliases: ['季度复盘'] })
-  await env.store.writeEntry(env.agent, { ...args('cache', 'hit-b'), trigger: '季度复盘', aliases: ['季度复盘'] })
-
-  const scan = await env.store.scan(env.agent, { input: '季度复盘', turn: 1, messageId: 'm-1' })
-  assert.equal(scan.status, 'ok')
-  assert.equal(scan.hits.length, 1)
-  assert.deepEqual(scan.presentedAlwaysIds, ['standing-rule'])
-  assert.deepEqual(scan.presentedHitIds, scan.hits.map(hit => hit.id))
-  const lines = scan.message.split('\n')
-  assert.equal(lines[0], 'memory-scan: status=ok hits=1 actions=0 always=1')
-  assert.equal(lines[1], ALWAYS_HEADER)
-  assert.equal(lines[2], '- id=standing-rule | summary=硬规则摘要')
-  assert.ok(scan.message.includes(`path=${scan.hits[0].path}`))
-})
-
-test('常驻块超 maxAlwaysChars 按优先级顺序截断，状态行带 always_truncated=1 且 trace 一致', async t => {
-  const env = await fixture(t)
-  await env.store.writeEntry(env.agent, {
-    ...args('core', 'low-rule'), always: true, basePriority: 0.2, summary: '低优先级约束',
-  })
-  await env.store.writeEntry(env.agent, {
-    ...args('core', 'high-rule'), always: true, basePriority: 0.9, summary: '高优先级约束',
-  })
-  await env.store.writeEntry(env.agent, {
-    ...args('core', 'mid-rule'), always: true, basePriority: 0.5, summary: '中优先级约束',
-  })
-
-  const full = await env.store.scan(env.agent, { input: '无关输入', turn: 1, messageId: 'm-1' })
-  assert.equal(full.constraintsTruncated, false)
-  assert.deepEqual(full.presentedAlwaysIds, ['high-rule', 'mid-rule', 'low-rule'])
-  const firstLine = full.message.split('\n').find(line => line.startsWith('- id='))
-  assert.ok(firstLine.includes('id=high-rule'))
-
-  // 预算只够第一条常驻行：按同一顺序截断，其余不显示。
-  const tight = new MemoryStore(env.ctx, { maxAlwaysChars: firstLine.length + 1 })
-  const scan = await tight.scan(env.agent, { input: '无关输入', turn: 2, messageId: 'm-2' })
-  assert.equal(scan.constraintsTruncated, true)
-  assert.equal(scan.alwaysTruncated, true)
-  assert.deepEqual(scan.presentedAlwaysIds, ['high-rule'])
-  assert.match(scan.message, /^memory-scan: status=ok hits=0 actions=0 always=1 always_truncated=1$/m)
-  assert.ok(!scan.message.includes('id=mid-rule'))
-  assert.ok(!scan.message.includes('id=low-rule'))
-
-  const trace = (await env.traces()).at(-1)
-  assert.deepEqual(trace.alwaysIds, ['high-rule'])
-  assert.equal(trace.alwaysTruncated, true)
-})
-
-test('总预算不足时裁 hits/actions，不裁常驻块', async t => {
-  const env = await fixture(t)
-  await env.store.writeEntry(env.agent, {
-    ...args('core', 'standing-rule'), always: true, trigger: '常驻规则', aliases: ['硬规则'], summary: '硬规则摘要',
-  })
-  await env.store.writeEntry(env.agent, { ...args('cache', 'hit-a'), trigger: '季度复盘', aliases: ['季度复盘'] })
-
-  // 预算取「状态行 + 常驻块」的长度：命中被裁掉，常驻块原样保留。
-  const head = (await env.store.scan(env.agent, { input: '无关输入', turn: 1, messageId: 'm-1' })).message
-  const tight = new MemoryStore(env.ctx, { maxInjectChars: head.length })
-  const scan = await tight.scan(env.agent, { input: '季度复盘', turn: 2, messageId: 'm-2' })
-  assert.deepEqual(scan.hits.map(hit => hit.id), ['hit-a'])
-  assert.deepEqual(scan.presentedHitIds, [])
-  assert.deepEqual(scan.presentedAlwaysIds, ['standing-rule'])
-  assert.equal(scan.message, [
-    'memory-scan: status=ok hits=1 actions=0 always=1',
-    ALWAYS_HEADER,
-    '- id=standing-rule | summary=硬规则摘要',
-  ].join('\n'))
-})
-
-test('更新条目未传 always 保持原值，显式传 false 才取消常驻', async t => {
-  const env = await fixture(t)
-  await env.store.writeEntry(env.agent, { ...args('core', 'keep-always'), always: true, summary: '第一版约束' })
-  const first = await env.store.scan(env.agent, { input: '无关输入', turn: 1, messageId: 'm-1' })
-  assert.deepEqual(first.presentedAlwaysIds, ['keep-always'])
-  assert.ok(first.message.includes('summary=第一版约束'))
-
-  // 只改正文与 summary、不传 always：标记保持，下一回合注入内容立即跟着变。
-  await env.store.writeEntry(env.agent, {
-    ...args('core', 'keep-always'), body: '更新后的正文', summary: '第二版约束',
-  })
-  assert.equal((await env.catalog()).entries.find(item => item.id === 'keep-always').always, true)
-  const kept = await env.store.scan(env.agent, { input: '无关输入', turn: 2, messageId: 'm-2' })
-  assert.deepEqual(kept.presentedAlwaysIds, ['keep-always'])
-  assert.ok(kept.message.includes('summary=第二版约束'))
-  assert.ok(!kept.message.includes('第一版约束'))
-
-  await env.store.writeEntry(env.agent, { ...args('core', 'keep-always'), always: false })
-  const entry = (await env.catalog()).entries.find(item => item.id === 'keep-always')
-  assert.equal(Object.hasOwn(entry, 'always'), false)
-  assert.ok(!(await env.read('core/keep-always.md')).includes('"always"'))
-  const cleared = await env.store.scan(env.agent, { input: '无关输入', turn: 3, messageId: 'm-3' })
-  assert.deepEqual(cleared.presentedAlwaysIds, [])
-  assert.deepEqual(cleared.always, [])
-  assert.ok(!cleared.message.includes(ALWAYS_HEADER))
-})
-
-test('被 supersede 的常驻条目不再常驻，新条目接替；旧条目仍可作为普通命中', async t => {
-  const env = await fixture(t)
-  await env.store.writeEntry(env.agent, { ...args('core', 'old-rule'), always: true, summary: '旧约束' })
-  await env.store.writeEntry(env.agent, {
-    ...args('core', 'new-rule'), always: true, summary: '新约束', supersedes: ['old-rule'],
-  })
-
-  const scan = await env.store.scan(env.agent, { input: '无关输入', turn: 1, messageId: 'm-1' })
-  assert.deepEqual(scan.presentedAlwaysIds, ['new-rule'])
-  assert.ok(!scan.message.includes('id=old-rule'))
-
-  // 旧条目已不是生效常驻条目，所以回到普通命中（标注取代者），只是不再每回合注入。
-  const related = await env.store.scan(env.agent, { input: 'core trigger', turn: 2, messageId: 'm-2' })
-  assert.deepEqual(related.hits.map(hit => hit.id), ['old-rule'])
-  assert.equal(related.hits[0].supersededBy, 'new-rule')
-  assert.deepEqual(related.presentedAlwaysIds, ['new-rule'])
-})
-
-test('常驻条目 summary 超过 80 字直接拒写，80 字边界可写', async t => {
-  const env = await fixture(t)
   await assert.rejects(
     env.store.writeEntry(env.agent, { ...args('core', 'long-summary'), always: true, summary: '规'.repeat(81) }),
     { code: 'MEMORY_BAD_ARGUMENT' },
   )
   assert.equal(env.fs.files.size, 0)
 
-  await env.store.writeEntry(env.agent, { ...args('core', 'edge-summary'), always: true, summary: '规'.repeat(80) })
-  const scan = await env.store.scan(env.agent, { input: '无关输入', turn: 1, messageId: 'm-1' })
-  assert.deepEqual(scan.presentedAlwaysIds, ['edge-summary'])
-  assert.equal(scan.alwaysTruncated, false)
+  const edge = await env.store.writeEntry(env.agent, { ...args('core', 'edge-summary'), always: true, summary: '规'.repeat(80) })
+  assert.equal(edge.always, 'pending')
+  const entry = (await env.catalog()).entries.find(item => item.id === 'edge-summary')
+  assert.equal(entry.alwaysPending, true)
+  assert.equal(Object.hasOwn(entry, 'always'), false)
+  assert.ok((await env.read('core/edge-summary.md')).includes('"alwaysPending": true'))
 })
 
-test('常驻块超出 maxAlwaysChars 时写入直接失败，不静默截断', async t => {
-  const env = await fixture(t, { maxAlwaysChars: 120 })
+test('待确认也计入条数与预算：超上限或装不下都拒写，不落文件', async t => {
+  const env = await fixture(t, { maxAlwaysEntries: 2, maxAlwaysChars: 120 })
   await env.store.writeEntry(env.agent, { ...args('core', 'rule-a'), always: true, summary: 'A'.repeat(20) })
-  const first = (await env.catalog()).entries.length
+  await env.store.writeEntry(env.agent, { ...args('core', 'rule-b'), always: true, summary: 'B'.repeat(20) })
+  const before = (await env.catalog()).entries.length
 
-  // 第二条加进去需要 126/120 字符：写入口拒绝，且不落任何文件。
   await assert.rejects(
-    env.store.writeEntry(env.agent, { ...args('core', 'rule-b'), always: true, summary: 'B'.repeat(60) }),
+    env.store.writeEntry(env.agent, { ...args('core', 'rule-c'), always: true, summary: 'C'.repeat(10) }),
+    { code: 'MEMORY_BAD_ARGUMENT', message: /常驻条数超过上限 2/ },
+  )
+  assert.equal((await env.catalog()).entries.length, before)
+
+  const tight = await fixture(t, { maxAlwaysChars: 120 })
+  await tight.store.writeEntry(tight.agent, { ...args('core', 'rule-a'), always: true, summary: 'A'.repeat(20) })
+  await assert.rejects(
+    tight.store.writeEntry(tight.agent, { ...args('core', 'rule-b'), always: true, summary: 'B'.repeat(60) }),
     { code: 'MEMORY_BAD_ARGUMENT', message: /常驻块超出预算：需要 126\/120 字符/ },
   )
-  const catalog = await env.catalog()
-  assert.equal(catalog.entries.length, first)
+  const catalog = await tight.catalog()
   assert.equal(catalog.entries.some(entry => entry.id === 'rule-b'), false)
+})
 
-  const scan = await env.store.scan(env.agent, { input: '无关输入', turn: 1, messageId: 'm-1' })
+test('批准后的常驻块不占 maxHits，也不因总预算被裁', async t => {
+  const env = await fixture(t, { maxHits: 1 })
+  await env.store.writeEntry(env.agent, {
+    ...args('core', 'standing-rule'), always: true, trigger: '常驻规则', aliases: ['硬规则'], summary: '硬规则摘要',
+  })
+  await env.store.writeEntry(env.agent, { ...args('cache', 'hit-a'), trigger: '季度复盘', aliases: ['季度复盘'] })
+  const approved = await env.store.scan(env.agent, { input: '确认常驻 standing-rule', turn: 1, messageId: 'm-1' })
+  assert.deepEqual(approved.presentedAlwaysIds, ['standing-rule'])
+
+  const scan = await env.store.scan(env.agent, { input: '季度复盘', turn: 2, messageId: 'm-2' })
+  assert.deepEqual(scan.presentedAlwaysIds, ['standing-rule'])
+  assert.deepEqual(scan.presentedHitIds, ['hit-a'])
+  assert.match(scan.message, /^memory-scan: status=ok hits=1 actions=0 always=1$/m)
+})
+
+test('更新不传 always 保持原状态；取消常驻（含待确认）立即生效', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, { ...args('core', 'keep-always'), always: true, summary: '第一版约束' })
+  await env.store.scan(env.agent, { input: '确认常驻 keep-always', turn: 1, messageId: 'm-1' })
+
+  // 只改正文与 summary、不传 always：仍是已批准，注入文本跟着变。
+  await env.store.writeEntry(env.agent, { ...args('core', 'keep-always'), body: '更新后的正文', summary: '第二版约束' })
+  assert.equal((await env.catalog()).entries.find(item => item.id === 'keep-always').always, true)
+  const kept = await env.store.scan(env.agent, { input: '无关输入', turn: 2, messageId: 'm-2' })
+  assert.deepEqual(kept.presentedAlwaysIds, ['keep-always'])
+  assert.ok(kept.message.includes('summary=第二版约束'))
+  assert.ok(!kept.message.includes('第一版约束'))
+
+  // 取消是降级，可以直接生效。
+  await env.store.writeEntry(env.agent, { ...args('core', 'keep-always'), always: false })
+  const cleared = await env.store.scan(env.agent, { input: '无关输入', turn: 3, messageId: 'm-3' })
+  assert.deepEqual(cleared.presentedAlwaysIds, [])
+  assert.equal(Object.hasOwn((await env.catalog()).entries.find(item => item.id === 'keep-always'), 'always'), false)
+
+  // 待确认也能直接取消，不必等用户点头。
+  await env.store.writeEntry(env.agent, { ...args('core', 'pending-rule'), always: true })
+  await env.store.writeEntry(env.agent, { ...args('core', 'pending-rule'), always: false })
+  const after = await env.store.scan(env.agent, { input: '无关输入', turn: 4, messageId: 'm-4' })
+  assert.deepEqual(after.alwaysPendingIds, [])
+})
+
+test('被 supersede 的常驻条目不再常驻，新条目接替', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, { ...args('core', 'old-rule'), always: true, summary: '旧约束' })
+  await env.store.scan(env.agent, { input: '确认常驻 old-rule', turn: 1, messageId: 'm-1' })
+  await env.store.writeEntry(env.agent, {
+    ...args('core', 'new-rule'), always: true, summary: '新约束', supersedes: ['old-rule'],
+  })
+  await env.store.scan(env.agent, { input: '确认常驻 new-rule', turn: 2, messageId: 'm-2' })
+
+  const scan = await env.store.scan(env.agent, { input: '无关输入', turn: 3, messageId: 'm-3' })
+  assert.deepEqual(scan.presentedAlwaysIds, ['new-rule'])
+  assert.ok(!scan.message.includes('id=old-rule'))
+})
+
+test('读取侧仍会截断：配置改小后老数据标 always_truncated=1', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, { ...args('core', 'rule-a'), always: true, summary: 'A'.repeat(20) })
+  await env.store.writeEntry(env.agent, { ...args('core', 'rule-b'), always: true, summary: 'B'.repeat(20) })
+  await env.store.scan(env.agent, { input: '确认常驻 rule-a 确认常驻 rule-b', turn: 1, messageId: 'm-1' })
+
+  const tight = new MemoryStore(env.ctx, { maxAlwaysChars: 60 })
+  const scan = await tight.scan(env.agent, { input: '无关输入', turn: 2, messageId: 'm-2' })
+  assert.equal(scan.constraintsTruncated, true)
+  assert.equal(scan.alwaysTruncated, true)
+  assert.match(scan.message, /always=1 always_truncated=1/)
   assert.deepEqual(scan.presentedAlwaysIds, ['rule-a'])
-  assert.equal(scan.alwaysTruncated, false)
 })

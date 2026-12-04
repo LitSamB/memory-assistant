@@ -16,6 +16,8 @@ export const DEFAULT_RECALL_OPTIONS = Object.freeze({
   // 单条常驻摘要的上限另算（maxAlwaysSummaryChars）：常驻块每回合都注入，摘要要短到能当规则读。
   maxAlwaysChars: 900,
   maxAlwaysSummaryChars: 80,
+  // 常驻条数上限：比字符预算更直接的制度闸——硬规则越多，每回合的固定成本越高，也越难真正遵守。
+  maxAlwaysEntries: 6,
   protectedAge: 1,
   expireAge: 5,
 })
@@ -645,11 +647,12 @@ function selectAlwaysForPresentation(source, options) {
   return { lines, ids, truncated, provided: items.length > 0 }
 }
 
-/** 状态行的常驻读数：只有本回合真有常驻条目（或被截断）时才追加，旧状态行不变。 */
-function alwaysStatusSuffix(selection) {
+/** 状态行的常驻读数：只有本回合真有常驻条目（或被截断/有待确认）时才追加，旧状态行不变。 */
+function alwaysStatusSuffix(selection, pendingCount) {
   const parts = []
   if (selection.provided) parts.push(`always=${selection.ids.length}`)
   if (selection.truncated) parts.push('always_truncated=1')
+  if (pendingCount > 0) parts.push(`always_pending=${pendingCount}`)
   return parts.length === 0 ? '' : ` ${parts.join(' ')}`
 }
 
@@ -680,7 +683,8 @@ export function buildRecallPresentation(scan, options = DEFAULT_RECALL_OPTIONS) 
   const alwaysSelection = selectAlwaysForPresentation(source, options)
   const hasAlways = alwaysSelection.lines.length > 0
   const presentedAlwaysIds = [...new Set(alwaysSelection.ids)]
-  const statusLine = `memory-scan: status=ok hits=${hits.length} actions=${actions.length}${alwaysStatusSuffix(alwaysSelection)}${ledgerSuffix(source.ledger)}`
+  const pendingCount = Array.isArray(source.alwaysPendingIds) ? source.alwaysPendingIds.length : 0
+  const statusLine = `memory-scan: status=ok hits=${hits.length} actions=${actions.length}${alwaysStatusSuffix(alwaysSelection, pendingCount)}${ledgerSuffix(source.ledger)}`
   // 常驻块与状态行一起构成「头部」：总预算不够时只裁 hits/actions，不裁头部。
   const headLines = hasAlways ? [statusLine, ALWAYS_HEADER, ...alwaysSelection.lines] : [statusLine]
   const head = headLines.join('\n')

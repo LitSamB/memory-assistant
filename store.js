@@ -106,6 +106,18 @@ function numericOption(value, fallback, { integer = true, minimum = 0, maximum =
   return Math.min(result, maximum)
 }
 
+/**
+ * 用户确认常驻的暗号：「确认常驻 <id>」。
+ * 只看用户自己打的字——模型的工具调用伪造不了这一句，所以这是代码层的同意闸门。
+ */
+const ALWAYS_APPROVAL_TOKEN = /确认常驻[：:\s]*([a-z0-9][a-z0-9-]*)/gi
+
+function alwaysApprovalTokens(text) {
+  const found = []
+  for (const match of String(text ?? '').matchAll(ALWAYS_APPROVAL_TOKEN)) found.push(match[1].toLowerCase())
+  return [...new Set(found)]
+}
+
 /** Managed, workspace-local storage for the three memory zones. */
 export class MemoryStore extends Service {
   static inject = ['fs', 'workingDirectory', 'memoryKeeper']
@@ -119,7 +131,7 @@ export class MemoryStore extends Service {
   _options() {
     const source = this.config
     const options = { ...DEFAULT_RECALL_OPTIONS }
-    for (const key of ['maxIndexLines', 'maxIndexBytes', 'maxCoreLines', 'maxLongLines', 'maxCacheLines', 'maxHits', 'maxSearchHits', 'maxActions', 'maxInjectChars', 'maxAlwaysChars', 'maxAlwaysSummaryChars', 'protectedAge', 'expireAge']) {
+    for (const key of ['maxIndexLines', 'maxIndexBytes', 'maxCoreLines', 'maxLongLines', 'maxCacheLines', 'maxHits', 'maxSearchHits', 'maxActions', 'maxInjectChars', 'maxAlwaysChars', 'maxAlwaysSummaryChars', 'maxAlwaysEntries', 'protectedAge', 'expireAge']) {
       if (typeof source[key] === 'number' && Number.isFinite(source[key]) && source[key] >= 0) {
         options[key] = Math.floor(source[key])
       }
@@ -527,13 +539,24 @@ export class MemoryStore extends Service {
       let candidates = []
       let always = []
       let constraintsTruncated = false
+      let alwaysPromoted = []
+      let alwaysPendingIds = []
+      let approvalError
       let status = 'ok'
       let error
 
       try {
         currentWake = await this._currentWake(agent)
         const snapshot = await this._readCatalog(agent)
-        indexRevision = snapshot.catalog.indexRevision
+        // 常驻的「同意」只能来自用户输入：模型无法用工具调用伪造这句话。
+        const approval = await this._approvePendingAlways(agent, snapshot, String(input ?? ''), currentWake)
+        const entries = approval.entries
+        indexRevision = approval.indexRevision
+        alwaysPromoted = approval.promoted
+        if (approval.error !== undefined) approvalError = approval.error
+        alwaysPendingIds = entries
+          .filter(entry => entry.zone === 'core' && entry.status === 'active' && entry.alwaysPending === true)
+          .map(entry => entry.id)
         const shortTerm = await this._snapshot(agent, 'short-term.md')
         const parsed = parseOpenActions(shortTerm.content ?? '')
         if (!Array.isArray(parsed)) throw new TypeError('parseOpenActions 返回值不是数组')
@@ -543,7 +566,7 @@ export class MemoryStore extends Service {
         })
         const options = { ...this._options(), currentWake }
         // 先编译常驻块：这些条目每回合固定注入，因此不再参与 hits 匹配。
-        const selected = selectAlwaysEntries(snapshot.catalog.entries, options)
+        const selected = selectAlwaysEntries(entries, options)
         always = selected.entries.map(entry => ({
           id: entry.id,
           zone: entry.zone,
@@ -552,7 +575,7 @@ export class MemoryStore extends Service {
           path: entry.path,
         }))
         constraintsTruncated = selected.truncated
-        const matched = matchRecallEntries(snapshot.catalog.entries, String(input ?? ''), {
+        const matched = matchRecallEntries(entries, String(input ?? ''), {
           ...options,
           excludeIds: always.map(item => item.id),
         })
@@ -567,6 +590,11 @@ export class MemoryStore extends Service {
         status = 'error'
         error = errorText(cause)
       }
+      // 转正失败不该让整次扫描失败：条目留在待确认，用户下一回合再说一次即可。
+      if (approvalError !== undefined && error === undefined) {
+        status = 'error'
+        error = `常驻转正失败：${approvalError}`
+      }
 
       let result = {
         status,
@@ -577,6 +605,7 @@ export class MemoryStore extends Service {
         currentWake,
         indexRevision,
         always,
+        alwaysPendingIds,
         constraintsTruncated,
         ...(typeof ledger === 'string' && ledger !== '' ? { ledger } : {}),
         ...(error === undefined ? {} : { error }),
@@ -601,6 +630,8 @@ export class MemoryStore extends Service {
         actionIds: actions.map(action => action.id),
         alwaysIds: presentation.presentedAlwaysIds,
         alwaysTruncated: presentation.alwaysTruncated,
+        alwaysPromoted,
+        alwaysPendingIds,
         status,
         ...(error === undefined ? {} : { error }),
       }
@@ -617,6 +648,57 @@ export class MemoryStore extends Service {
 
       return { ...result, ...presentation }
     })
+  }
+
+  /**
+   * 把用户确认过的「待确认常驻」转正。触发条件只有一个：用户这回合的原文里出现
+   * 「确认常驻 <id>」。模型的工具调用伪造不了用户输入，所以这一句就是同意本身。
+   * 失败不影响扫描：条目留在待确认，下一回合用户再说一次即可。
+   */
+  async _approvePendingAlways(agent, snapshot, input, currentWake) {
+    const unchanged = {
+      entries: snapshot.catalog.entries,
+      indexRevision: snapshot.catalog.indexRevision,
+      promoted: [],
+      error: undefined,
+    }
+    const wanted = new Set(alwaysApprovalTokens(input))
+    if (wanted.size === 0) return unchanged
+    const pending = snapshot.catalog.entries.filter(entry => entry.zone === 'core'
+      && entry.status === 'active' && entry.alwaysPending === true && wanted.has(entry.id))
+    if (pending.length === 0) return unchanged
+
+    const approvedAt = new Date().toISOString()
+    const promotedIds = new Set(pending.map(entry => entry.id))
+    const entries = snapshot.catalog.entries.map(entry => {
+      if (!promotedIds.has(entry.id)) return entry
+      const next = {
+        ...entry,
+        always: true,
+        alwaysApprovedAt: approvedAt,
+        alwaysApprovedWake: currentWake,
+        revision: (entry.revision ?? 0) + 1,
+      }
+      delete next.alwaysPending
+      delete next.alwaysRequestedAt
+      delete next.alwaysRequestedWake
+      return next
+    })
+    const catalog = { ...snapshot.catalog, indexRevision: snapshot.catalog.indexRevision + 1, entries }
+    try {
+      const changes = []
+      for (const entry of entries.filter(item => promotedIds.has(item.id))) {
+        const body = await this._snapshot(agent, entry.path)
+        if (typeof body.content !== 'string') throw new Error(`读不到正文：${entry.path}`)
+        changes.push({ path: entry.path, text: this._rewriteMetadata(body.content, entry) })
+      }
+      changes.push({ path: CATALOG_PATH, text: this._catalogText(catalog) })
+      changes.push(...this._indexChanges(catalog, 'core', currentWake))
+      await this._commit(agent, changes, new Map([[CATALOG_PATH, snapshot]]))
+      return { entries, indexRevision: catalog.indexRevision, promoted: [...promotedIds], error: undefined }
+    } catch (cause) {
+      return { ...unchanged, error: errorText(cause) }
+    }
   }
 
   /**
@@ -858,10 +940,25 @@ export class MemoryStore extends Service {
       }
       if (existing?.lastOpenedWake !== undefined) entry.lastOpenedWake = existing.lastOpenedWake
       if (existing?.lastPresentedWake !== undefined) entry.lastPresentedWake = existing.lastPresentedWake
-      // always 标记：未传时保持原值（不默认重置），显式传 false 才取消常驻。
-      // 只在 core 生效——其它 zone 传 true 已在 _validateWriteArgs 里拒绝。
-      if (args.always === undefined ? existing?.always === true : args.always) entry.always = true
-      else delete entry.always
+      // 常驻要用户点头才生效：这里只登记「待确认」，真正转正在 scan 里等用户打出
+      // 「确认常驻 <id>」。取消常驻是降级，可以直接生效。
+      const wantsAlways = args.always === undefined
+        ? (existing?.always === true || existing?.alwaysPending === true)
+        : args.always
+      if (!wantsAlways) {
+        delete entry.always
+        delete entry.alwaysPending
+        delete entry.alwaysRequestedAt
+        delete entry.alwaysRequestedWake
+      } else if (existing?.always === true) {
+        entry.always = true
+        delete entry.alwaysPending
+      } else {
+        entry.alwaysPending = true
+        entry.alwaysRequestedAt = existing?.alwaysRequestedAt ?? new Date().toISOString()
+        entry.alwaysRequestedWake = existing?.alwaysRequestedWake ?? currentWake
+        delete entry.always
+      }
       // 没有 aliases 的条目永远不会被扫描命中：trigger 只有被整句复现才匹配。
       // 与其静默写进去一条死记忆，不如在这里挡住。
       if (entry.aliases.length === 0) {
@@ -894,13 +991,23 @@ export class MemoryStore extends Service {
       // 常驻是每回合注入的硬规则：写入口要拒绝「装不下」的写入，而不是让读取侧静默截掉末尾——
       // 被截掉的规则等于不存在，而且没人会发现。读取侧仍保留截断能力（历史数据、手工改文件）。
       const options = this._options()
-      if (entry.always === true && charLength(entry.summary) > options.maxAlwaysSummaryChars) {
+      const alwaysLike = entry.always === true || entry.alwaysPending === true
+      if (alwaysLike && charLength(entry.summary) > options.maxAlwaysSummaryChars) {
         throw new MemoryStoreError(
           `常驻条目的 summary 不得超过 ${options.maxAlwaysSummaryChars} 字（当前 ${charLength(entry.summary)} 字）：常驻块每回合都注入，摘要要短到能当规则读`,
           'MEMORY_BAD_ARGUMENT',
         )
       }
-      const alwaysSelection = selectAlwaysEntries(entries, options)
+      // 待确认的条目按「将来会生效」计入预算与条数，免得用户点头之后才发现装不下。
+      const projected = entries.map(item => (item.alwaysPending === true ? { ...item, always: true } : item))
+      const effective = selectAlwaysEntries(projected, { ...options, maxAlwaysChars: Number.MAX_SAFE_INTEGER })
+      if (effective.entries.length > options.maxAlwaysEntries) {
+        throw new MemoryStoreError(
+          `常驻条数超过上限 ${options.maxAlwaysEntries}（当前 ${effective.entries.length}）：硬规则越多越守不住，请先合并或取消一条`,
+          'MEMORY_BAD_ARGUMENT',
+        )
+      }
+      const alwaysSelection = selectAlwaysEntries(projected, options)
       if (alwaysSelection.truncated) {
         throw new MemoryStoreError(
           `常驻块超出预算：需要 ${alwaysSelection.total}/${options.maxAlwaysChars} 字符，放不下的规则会被整条丢弃，所以这里直接拒写。请合并条目或缩短 summary`,
@@ -919,7 +1026,14 @@ export class MemoryStore extends Service {
       ]
       const bases = new Map([[CATALOG_PATH, snapshot]])
       await this._commit(agent, changes, bases)
-      return { id, path, zone: args.zone, revision: entry.revision, currentWake }
+      return {
+        id,
+        path,
+        zone: args.zone,
+        revision: entry.revision,
+        currentWake,
+        always: entry.always === true ? 'approved' : (entry.alwaysPending === true ? 'pending' : 'none'),
+      }
     })
   }
 

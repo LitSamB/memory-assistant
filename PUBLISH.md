@@ -1,6 +1,6 @@
-# 发布到 npm（v0.3.1）
+# 发布到 npm（v0.3.2）
 
-> 状态：0.1.0 / 0.2.x / 0.3.0 已发布，线上当前是 0.3.0；0.3.1 已在仓库就绪（未提交）。下面是发布与验证步骤，GitHub 发布由你负责，npm 由你按本文操作。
+> 状态：0.1.0 / 0.2.x / 0.3.0 已发布，线上当前是 0.3.0；0.3.2 已在仓库就绪（未提交）。下面是发布与验证步骤，GitHub 发布由你负责，npm 由你按本文操作。
 > 核实时间：2026-12-04。
 
 ## 0. 发布前必须知道的
@@ -18,7 +18,7 @@
 npm login                 # 浏览器/OTP 登录
 npm whoami                # 确认登录身份
 cd E:\Users\lenovo\Documents\deepseek-harness\default-workspace\memory-assistant
-node --test               # 应为 114 tests / 113 pass / 1 skip / 0 fail
+node --test               # 应为 112 tests / 111 pass / 1 skip / 0 fail
 npm pack --dry-run        # 看会打进 tarball 的文件清单
 ```
 

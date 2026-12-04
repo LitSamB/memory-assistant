@@ -209,7 +209,7 @@ export function createMemoryWriteTool(ctx, isEligible, hooks = {}) {
         supersedes: { type: 'array', items: { type: 'string' }, description: 'Optional ids this entry replaces (core corrections). Superseded entries keep their file untouched but sink to the bottom of recall.' },
         evidenceType: { type: 'string', enum: ['user-explicit', 'verified-stable-fact'], description: 'Required for core: explicit user preference or verified stable fact.' },
         evidence: { type: 'string', description: 'Required for core: concrete user statement or reproducible verification evidence; non-empty, at most 10000 characters.' },
-        always: { type: 'boolean', description: 'Optional, core only: true marks the entry as a standing constraint that is injected every turn regardless of keyword matches. Rejected for cache/long. Omit when updating to keep the current value; pass false to stop injecting it.' },
+        always: { type: 'boolean', description: 'Optional, core only: request that this entry become a standing constraint injected every turn. It does NOT take effect immediately — the entry stays pending until the user themselves replies 「确认常驻 <id>」 in a real turn; only then is it promoted. Pass false to cancel. Rejected for cache/long.' },
       },
       oneOf: [
         {
@@ -239,15 +239,21 @@ export function createMemoryWriteTool(ctx, isEligible, hooks = {}) {
           to: { type: 'string', enum: ['cache', 'core', 'long'] },
           revision: { type: 'integer', description: 'Positive entry revision enforced by the store.' },
           currentWake: { type: 'integer', description: 'Current positive wake number enforced by the store.' },
+          always: { type: 'string', enum: ['approved', 'pending', 'none'], description: 'Standing-constraint state after this write.' },
         },
         required: ['action', 'id', 'revision', 'currentWake'],
         additionalProperties: false,
       },
-      render: (_args, value) => [{ type: 'text', text: value.action === 'confirm'
-        ? `已确认记忆复用：${value.id}（当前清醒期 ${value.currentWake}）。`
-        : value.action === 'move'
-          ? `已迁移受管记忆：${value.id}（${value.from ?? '?'} → ${value.to ?? value.zone ?? '?'}，${value.path ?? ''}）。`
-          : `已写入受管记忆：${value.id}（${value.zone}，${value.path}）。` }],
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.action === 'confirm'
+          ? `已确认记忆复用：${value.id}（当前清醒期 ${value.currentWake}）。`
+          : value.action === 'move'
+            ? `已迁移受管记忆：${value.id}（${value.from ?? '?'} → ${value.to ?? value.zone ?? '?'}，${value.path ?? ''}）。`
+            : `已写入受管记忆：${value.id}（${value.zone}，${value.path}）。${value.always === 'pending'
+              ? `常驻标记还是待确认：请让用户自己回复「确认常驻 ${value.id}」，那一回合才会转正并进常驻块。`
+              : value.always === 'approved' ? '常驻已生效。' : ''}`,
+      }],
     },
     async execute(args, exec) {
       const agent = exec.agent

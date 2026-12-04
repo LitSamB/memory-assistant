@@ -59,6 +59,10 @@ Memory Assistant 是一个 DeepSeek Harness 记忆型预设插件。它把记忆
 
 规则类 core 可以标成常驻：`memory_write` 加 `always: true`（**只有 `core` 允许**；`cache` / `long-term` 传 true 会在写文件前就抛 `MEMORY_BAD_ARGUMENT`，传非布尔值同样拒绝）。它解决的是「规则只在被关键词命中时才出现，改一条 core 不等于改规则」——persona 里的条款是发布时人工抄的静态文本；标成常驻后，改 summary 就是改下一回合注入的规则文本。
 
+**但它不是模型自己能生效的**：写 `always: true` 只是**登记待确认**——条目不会立刻进常驻块，要用户在那个真实回合里亲手打出「确认常驻 <id>」，下一次扫描才会转正（同一回合就生效）。这条闸门看的是用户输入原文，模型的工具调用伪造不了，所以「把什么变成硬规则」的最终决定权在用户手里，不在模型手里。取消常驻（`always: false`）是降级，可以直接生效，不必等确认。
+
+- 待确认期间：状态行出现 `always_pending=N`，条目按普通 core 参与召回，但不进常驻块；用户打出确认句的那一回合，扫描把它转正，trace 记 `alwaysPromoted`。
+
 - 每回合 `scan` 先编译常驻块再匹配：块放在状态行之后、命中之前，标题固定为「常驻约束（硬规则，必须遵守；不是可选背景）」，每行形如 `- id=<id> | summary=<summary>`（只放摘要，不放正文与路径）。
 - 常驻条目不参与命中匹配（不会重复出现在 hits 里），也不占用 `maxHits` / `maxActions`；它们不进 `markInjected`，因此不增长 `presentCount`——常驻是「每回合都在」，不需要再用呈现次数证明自己在用。
 - 预算：`maxAlwaysChars`（默认 900，只算条目行、不含标题行）。写入时先算总账：加进去放不下就**整条拒写**（`MEMORY_BAD_ARGUMENT`，错误里报「需要 X/900 字符」），不允许静默截断——被截掉的规则等于不存在，而且没人会发现。读取侧遇到历史数据超预算时仍按 `basePriority` 降序 → 最近确认清醒期降序 → id 升序保留前缀，并给状态行加 `always_truncated=1`；状态行的 `always=N` 是**实际呈现**条数。总预算 `maxInjectChars` 不够时先裁命中与动作，不裁常驻块。
@@ -145,12 +149,13 @@ maxActions: 3
 maxInjectChars: 1800
 maxAlwaysChars: 900
 maxAlwaysSummaryChars: 80
+maxAlwaysEntries: 6
 maxPeriodSections: 3
 ```
 
 `maxCoreLines` / `maxLongLines` / `maxCacheLines` 是 `recall/L0.md` 的分区配额：每个区只列前几条，其余压成一行指针指向该区的 `index.md`。core 只增不减，不封顶会把整页吃满；cache 自身有衰减退场，long 目前只有期志一条。`maxIndexLines` / `maxIndexBytes` 仍作为整体兜底。
 
-`maxAlwaysChars`（默认 900）是常驻约束块自己的预算，与 `maxInjectChars` 相互独立、且在总预算里优先：900 约装 6 条（每行 `id`+`summary` 约 100–150 字符）。**写入侧会先算这笔账**——加进去放不下就整条拒写（`MEMORY_BAD_ARGUMENT`，带「需要 X/900 字符」），不会等到注入时静默截断；读取侧仍保留截断能力（历史数据、手工改过的文件）。`maxAlwaysSummaryChars`（默认 80）限制单条常驻摘要的长度：常驻块每回合都注入，摘要要短到能当规则读；普通（非常驻）core 条目的 summary 仍是 200 字上限。调大 `maxAlwaysChars` 等于每回合多交固定上下文税，不建议超过 1200。
+`maxAlwaysChars`（默认 900）是常驻约束块自己的预算，与 `maxInjectChars` 相互独立、且在总预算里优先：900 约装 6 条（每行 `id`+`summary` 约 100–150 字符）。**写入侧会先算这笔账**——加进去放不下就整条拒写（`MEMORY_BAD_ARGUMENT`，带「需要 X/900 字符」），不会等到注入时静默截断；读取侧仍保留截断能力（历史数据、手工改过的文件）。`maxAlwaysSummaryChars`（默认 80）限制单条常驻摘要的长度；`maxAlwaysEntries`（默认 6）限制常驻条数——硬规则越多越守不住，条数封顶比字数封顶更接近制度。普通（非常驻）core 条目的 summary 仍是 200 字上限。调大 `maxAlwaysChars` 等于每回合多交固定上下文税，不建议超过 1200。
 
 `memory-guard` 显式设置 `scanEnabled: true`，并保留既有 `thresholdRatio`、`headroomTokens`、`conservativeReservedTokens`、`marginTokens`、`fallbackSteps` 与租约配置。压缩参数应与 preset 内的 `compaction-basic` 保持一致。`allowForcedHandoff`（默认 `true`）控制 `memory_handoff` 工具是否注册；关掉后只剩上下文压力一条触发路径。
 
@@ -205,10 +210,10 @@ node --check tooling.js
 - 索引与召回：`supersedes` 降权/沉底/命中行标注、宽窗口合取、L0 分区配额与指针行、`confirmedAt` 排序、zone index 与 L0 同源、`memory_search` 只读且不改计数。
 - 交接与归档：`memory_handoff` 的注册闸门/每会话一次/owner 限制、标记必须位于最后一行、两类归档维护、墓碑删除与 deleted 状态、`unverified` 兜底告警。
 - 扫描：首回合与后续 action、实际呈现 ids、空文本/纯附件、命中与错误的区分。
-- 常驻约束：`always` 仅 core 合法（非 core 与非布尔值在写文件前拒绝）、无关输入仍注入、不重复进 hits、不占 `maxHits`、超 `maxAlwaysChars` 按序截断与 `always_truncated=1`、trace 的 `alwaysIds` 与呈现一致、更新未传标记保持原值、被 `supersede` 后不再常驻、摘要超 80 字拒写、预算不足拒写且不落文件。
+- 常驻约束：`always` 仅 core 合法（非 core 与非布尔值在写文件前拒绝）、写入只登记待确认、用户打「确认常驻 <id>」当回合转正、无关输入仍注入、不重复进 hits、不占 `maxHits`、超 `maxAlwaysChars` 按序截断与 `always_truncated=1`、trace 的 `alwaysIds`/`alwaysPromoted` 与呈现一致、更新未传标记保持原状态、被 `supersede` 后不再常驻、摘要超 80 字拒写、条数超上限拒写、预算不足拒写且不落文件。
 - 守卫与依赖边界：Windows 大小写路径守卫、`opened/cited` 不确认、扫描与维护不发起额外 LLM 请求。
 
-当前 Windows 开发验证结果为 **114 tests / 113 pass / 0 fail / 1 skip**；跳过项是仅在 POSIX 执行的大小写敏感专项。
+当前 Windows 开发验证结果为 **112 tests / 111 pass / 0 fail / 1 skip**；跳过项是仅在 POSIX 执行的大小写敏感专项。
 
 真实客户端：在隔离工作区跑过两轮 smoke（扫描先于用户消息、`memory_write` 成功、通用 `write` 被守卫拒绝、第四轮命中与呈现 id 一致、wake 不动、原工作区文件哈希未变）；归档链路在发布版上真实跑通两次（`lastArchive.by` 均为上一会话）。未覆盖的是高压力归档、steering/取消/底层重试、标记与 `session_handoff` 同消息，以及 `fallbackNotice` 的真实触发。
 
@@ -216,12 +221,14 @@ node --check tooling.js
 
 倒序，最新的在最上面。仓库本身用 git 管理（`git log` 可查），这里留一份给不看 git 的读者。
 
-### 2026-12-04（常驻块预算与写入闸门 / 0.3.1）
+### 2026-12-04（常驻预算、写入门禁与用户确认 / 0.3.2）
 
-1. **问题**：0.3.0 的 `maxAlwaysChars` 是 600。实测一行 `- id=… | summary=…` 约 100–150 字符（光 id 就占 30–50），600 只装得下 4 条；而且超额时是**注入时静默截掉末尾**——标了第五条，规则却没进上下文，只有 trace 里的 `always_truncated=1` 能看出来，人看不见。对「硬规则」来说这是最坏的失败方式。
-2. **改法**：默认 600 → 900（约 6 条）；新增 `maxAlwaysSummaryChars`（默认 80）限制单条常驻摘要；**写入侧先算总账**——加进去放不下就整条拒写（`MEMORY_BAD_ARGUMENT`，错误里报「需要 X/900 字符」），摘要超 80 字同样拒写，两者都在落文件之前判。读取侧仍保留截断能力（历史数据、手工改过的文件可能超预算），并标 `always_truncated=1`。
-3. **取舍**：为什么不继续加预算——总注入预算是 1800，常驻占得越多，同一回合的命中与动作越少；900 是「6 条规则」的合理上限。真要放更多规则，应该合并成一条「常驻约束集」，而不是加数字。
-4. **测试**：114 tests / 113 pass / 0 fail / 1 skip（基线 112 条全过 + 新增 2 条：摘要超限拒写、预算不足拒写且不落文件）。
+1. **问题一（预算）**：0.3.0 的 `maxAlwaysChars` 是 600。实测一行 `- id=… | summary=…` 约 100–150 字符（光 id 就占 30–50），600 只装得下 4 条；而且超额时是**注入时静默截掉末尾**——标了第五条，规则却没进上下文，只有 trace 里的 `always_truncated=1` 能看出来，人看不见。对「硬规则」来说这是最坏的失败方式。
+2. **问题二（权限）**：`always: true` 原本等于「模型有权把一句话写进每回合的上下文并标成硬规则」。代码只查 evidence 非空，判不了语义——「该不该算硬规则」完全在模型手里，这是治理缺口，不是理论问题。
+3. **改法（预算与闸门）**：默认 600 → 900（约 6 条）；新增 `maxAlwaysSummaryChars`（80）与 `maxAlwaysEntries`（6）；**写入侧先算总账**——放不下、条数超限、摘要超长都在落文件前拒写（`MEMORY_BAD_ARGUMENT`，带具体数字），读取侧仍保留截断能力（历史数据、手工改过的文件）并标 `always_truncated=1`。
+4. **改法（同意）**：`always: true` 不再立即生效，只登记 `alwaysPending`；只有用户在他自己的回合里打出「确认常驻 <id>」，扫描时才转正并进常驻块——这条闸门读的是用户输入原文，模型的工具调用伪造不了。取消常驻是降级，可以直接生效。待确认条目计入条数与预算，免得用户点头后才发现装不下。
+5. **取舍**：为什么不继续加预算——总注入预算是 1800，常驻占得越多，同一回合的命中与动作越少；900 是「6 条规则」的合理上限。真要放更多规则，应该合并成一条「常驻约束集」，而不是加数字。
+6. **测试**：112 tests / 111 pass / 0 fail / 1 skip。覆盖同意流程（待确认→用户确认当回合转正→之后每回合都在）、非 core/非布尔/超摘要/超条数/超预算四类拒写且不落文件、批准后不占 `maxHits`、取消立即生效、`supersede` 后不再常驻、读取侧截断仍标 `always_truncated=1`。
 
 ### 2026-12-04（core 常驻约束 / 0.3.0）
 
