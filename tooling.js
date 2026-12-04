@@ -190,7 +190,7 @@ export function createMemoryWriteTool(ctx, isEligible, hooks = {}) {
   }
   return {
     name: 'memory_write',
-    description: 'Write or update a managed long-term, cache, or core memory with a reuse trigger and source, or explicitly confirm reuse of an existing memory. action=move demotes an entry into cache (only long → cache and core → cache are allowed), letting it decay with cache lifetime — a demoted entry is gone after about five wakes unless reconfirmed. The body holds only the entry text: the store prepends the title and summary and appends the source, and strips duplicated copies. period-log accepts at most 3 「第 N 期」 sections. The plugin validates the entry and synchronizes all indexes. Use zone=core only for an explicit durable user preference or an independently verified stable fact. Do not use this tool for routine chat or to report memory operations.',
+    description: 'Write or update a managed long-term, cache, or core memory with a reuse trigger and source, or explicitly confirm reuse of an existing memory. action=move demotes an entry into cache (only long → cache and core → cache are allowed), letting it decay with cache lifetime — a demoted entry is gone after about five wakes unless reconfirmed. The body holds only the entry text: the store prepends the title and summary and appends the source, and strips duplicated copies. period-log accepts at most 3 「第 N 期」 sections. A core entry with always=true is injected every turn as a standing constraint instead of waiting for a keyword match. The plugin validates the entry and synchronizes all indexes. Use zone=core only for an explicit durable user preference or an independently verified stable fact. Do not use this tool for routine chat or to report memory operations.',
     parameters: {
       type: 'object',
       properties: {
@@ -209,6 +209,7 @@ export function createMemoryWriteTool(ctx, isEligible, hooks = {}) {
         supersedes: { type: 'array', items: { type: 'string' }, description: 'Optional ids this entry replaces (core corrections). Superseded entries keep their file untouched but sink to the bottom of recall.' },
         evidenceType: { type: 'string', enum: ['user-explicit', 'verified-stable-fact'], description: 'Required for core: explicit user preference or verified stable fact.' },
         evidence: { type: 'string', description: 'Required for core: concrete user statement or reproducible verification evidence; non-empty, at most 10000 characters.' },
+        always: { type: 'boolean', description: 'Optional, core only: true marks the entry as a standing constraint that is injected every turn regardless of keyword matches. Rejected for cache/long. Omit when updating to keep the current value; pass false to stop injecting it.' },
       },
       oneOf: [
         {

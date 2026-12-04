@@ -1,6 +1,6 @@
 # Memory Assistant
 
-Memory Assistant 是一个 DeepSeek Harness 记忆型预设插件。它把记忆保存在当前工作区的 `my-memories/`，提供被动/主动两区四类记忆、每真实用户回合一次的离线联想扫描，并在上下文接近压缩点时引导模型整理和归档。
+Memory Assistant 是一个 DeepSeek Harness 记忆型预设插件。它把记忆保存在当前工作区的 `my-memories/`，提供被动/主动两区四类记忆、每真实用户回合一次的离线联想扫描、每回合固定注入的 core 常驻约束，并在上下文接近压缩点时引导模型整理和归档。
 
 ## 功能
 
@@ -21,7 +21,7 @@ Memory Assistant 是一个 DeepSeek Harness 记忆型预设插件。它把记忆
 
 | 工具 | 作用 | 副作用 |
 |---|---|---|
-| `memory_write` | `long-term` / `cache` / `core` 的统一写入口：新增、更新、`confirm`、`action=move`（降级到 cache） | 改正文、catalog、L0 与 zone index；刷新确认期 |
+| `memory_write` | `long-term` / `cache` / `core` 的统一写入口：新增、更新、`confirm`、`action=move`（降级到 cache） | 改正文、catalog、L0 与 zone index；刷新确认期；`core` 条目可带 `always` 标成常驻 |
 | `memory_search` | 只读检索：按问题在 trigger/aliases 上匹配，返回至多 `maxSearchHits` 条摘要与路径 | 只追加一条 `memory-search` trace；不动计数与确认期 |
 | `memory_handoff` | 请求一次交接：只登记，由下一个模型步注入整理指令 | 不写记忆、不改 `state.json`；编号仍要等最终标记 |
 
@@ -30,6 +30,7 @@ Memory Assistant 是一个 DeepSeek Harness 记忆型预设插件。它把记忆
 - 每个真实用户回合扫描一次；工具续步和同一消息 retry 不重复扫描，新用户输入会重新扫描。
 - 扫描在模型步骤前完成，候选消息插到触发它的真实用户消息之前。下游拒绝该步骤时不记为已注入；retry 可复用已完成扫描。
 - 每轮最多 3 条命中、3 条待验证动作，总注入默认不超过 1800 字符；L0 默认最多 60 行、8 KiB。
+- 常驻约束块单独编译：`zone=core` 且 `always=true` 的生效条目不参与命中匹配，每回合固定排在状态行之后、命中之前，用独立的 `maxAlwaysChars`（默认 600）预算，不占 `maxHits` / `maxActions`；总预算不够时先裁命中与动作，不裁常驻块。没有任何常驻条目时，状态行与注入文本与旧版逐字一致。
 - `recall/L0.md` 的结构：标题行 + 每区一段（`## <zone> · N 条 · 全量见 <zone>/index.md` → 前几条 → `… 其余 K 条见 <zone>/index.md`）。区内排序：core 先按呈现次数（`presentCount`，只增不减区里唯一的使用信号），再按有效优先级 → 最近确认清醒期 → 末次确认时刻（`confirmedAt`）→ id；cache 不看呈现次数，由衰减档与 `confirmedAt` 决定。清醒期是粗粒度，同一期内写入的条目 wake 相同，靠 `confirmedAt` 才能让刚写/刚确认的排前面；没有该字段的旧条目视为 0、排在同档最后。区配额固定，core 的增长碰不到其它区的位置。各区 `index.md` 用同一套排序，所以 L0 省略掉的条目正好接在该文件头部之后。
 - 新会话首个 eligible 回合可独立呈现待验证动作，即使 `hits=0`，且预算不足时先裁 hits 以优先保留动作；后续回合仅在动作 id、next/doneWhen/source 与输入明确相关时呈现。实际通过预算截断的 hit/action ids 才写入 injected trace，被截掉的条目不会增加 presentCount，也不会被记为 opened/cited。
 - `hits=0` 与 `status=error` 明确区分。扫描失败不阻断正常回复，并留下错误状态；错误消息中的隐藏 hits 不计为已呈现。空文本和纯附件回合也会扫描为空，但不读取附件正文。
@@ -53,6 +54,18 @@ Memory Assistant 是一个 DeepSeek Harness 记忆型预设插件。它把记忆
 `core` 的写入分三层把关：代码只校验 `evidenceType` 合法且 `evidence` 非空（判不了语义）；工具描述给出参数约束；persona 提示词要求写入前过「三问」——这条是否长期成立、evidence 是否是可核对的原始原话或可复现命令、它是否会改变未来的默认行为。三问缺一，写 `long-term`。
 
 `core` 写入后不删改。纠正旧认识的唯一方式是写一条新条目，用 `supersedes` 声明它取代了谁：新旧条目都保留，召回时被取代的那条 `effectivePriority` ×0.25、排序沉到命中末尾，注入行尾部标注 `supersededBy=<新id>`。取代关系记在新条目上，旧文件的正文、revision、时间戳都不变。
+
+### core 常驻约束（`always`）
+
+规则类 core 可以标成常驻：`memory_write` 加 `always: true`（**只有 `core` 允许**；`cache` / `long-term` 传 true 会在写文件前就抛 `MEMORY_BAD_ARGUMENT`，传非布尔值同样拒绝）。它解决的是「规则只在被关键词命中时才出现，改一条 core 不等于改规则」——persona 里的条款是发布时人工抄的静态文本；标成常驻后，改 summary 就是改下一回合注入的规则文本。
+
+- 每回合 `scan` 先编译常驻块再匹配：块放在状态行之后、命中之前，标题固定为「常驻约束（硬规则，必须遵守；不是可选背景）」，每行形如 `- id=<id> | summary=<summary>`（只放摘要，不放正文与路径）。
+- 常驻条目不参与命中匹配（不会重复出现在 hits 里），也不占用 `maxHits` / `maxActions`；它们不进 `markInjected`，因此不增长 `presentCount`——常驻是「每回合都在」，不需要再用呈现次数证明自己在用。
+- 预算：`maxAlwaysChars`（默认 600，只算条目行、不含标题行）。超出时按 `basePriority` 降序 → 最近确认清醒期降序 → id 升序保留前缀，状态行追加 `always_truncated=1`；状态行的 `always=N` 是**实际呈现**条数。总预算 `maxInjectChars` 不够时先裁命中与动作，不裁常驻块。
+- 生效条件与 core 其它语义一致：`status=active`、未被 `supersedes` 取代。被取代的条目不再常驻（但仍可作为普通命中出现，带 `supersededBy`）；`action=move` 把 core 降到 cache 时标记会被清掉。
+- 留痕：`memory-scan` trace 增 `alwaysIds`（实际呈现的常驻 id）与 `alwaysTruncated`，与 `presentedHitIds` 并列。
+- 更新已有条目时未传 `always` 保持原值，显式传 `false` 才取消常驻。
+- 升级说明：这是 0.3.0 的行为；装上新版本后**重启 DSH 即可生效**（`cordis.patch.yml` 的配置与 persona 同理），不需要新开会话。
 
 ### 召回匹配口径
 
@@ -129,10 +142,13 @@ maxHits: 3
 maxSearchHits: 5
 maxActions: 3
 maxInjectChars: 1800
+maxAlwaysChars: 600
 maxPeriodSections: 3
 ```
 
 `maxCoreLines` / `maxLongLines` / `maxCacheLines` 是 `recall/L0.md` 的分区配额：每个区只列前几条，其余压成一行指针指向该区的 `index.md`。core 只增不减，不封顶会把整页吃满；cache 自身有衰减退场，long 目前只有期志一条。`maxIndexLines` / `maxIndexBytes` 仍作为整体兜底。
+
+`maxAlwaysChars`（默认 600）是常驻约束块自己的预算，与 `maxInjectChars` 相互独立、且在总预算里优先：调小会让常驻条目按优先级截断（状态行带 `always_truncated=1`），调大则挤占同一回合里命中与动作的空间——总预算并不因此变大。
 
 `memory-guard` 显式设置 `scanEnabled: true`，并保留既有 `thresholdRatio`、`headroomTokens`、`conservativeReservedTokens`、`marginTokens`、`fallbackSteps` 与租约配置。压缩参数应与 preset 内的 `compaction-basic` 保持一致。`allowForcedHandoff`（默认 `true`）控制 `memory_handoff` 工具是否注册；关掉后只剩上下文压力一条触发路径。
 
@@ -187,15 +203,25 @@ node --check tooling.js
 - 索引与召回：`supersedes` 降权/沉底/命中行标注、宽窗口合取、L0 分区配额与指针行、`confirmedAt` 排序、zone index 与 L0 同源、`memory_search` 只读且不改计数。
 - 交接与归档：`memory_handoff` 的注册闸门/每会话一次/owner 限制、标记必须位于最后一行、两类归档维护、墓碑删除与 deleted 状态、`unverified` 兜底告警。
 - 扫描：首回合与后续 action、实际呈现 ids、空文本/纯附件、命中与错误的区分。
+- 常驻约束：`always` 仅 core 合法（非 core 与非布尔值在写文件前拒绝）、无关输入仍注入、不重复进 hits、不占 `maxHits`、超 `maxAlwaysChars` 按序截断与 `always_truncated=1`、trace 的 `alwaysIds` 与呈现一致、更新未传标记保持原值、被 `supersede` 后不再常驻。
 - 守卫与依赖边界：Windows 大小写路径守卫、`opened/cited` 不确认、扫描与维护不发起额外 LLM 请求。
 
-当前 Windows 开发验证结果为 **101 tests / 100 pass / 0 fail / 1 skip**；跳过项是仅在 POSIX 执行的大小写敏感专项。
+当前 Windows 开发验证结果为 **112 tests / 111 pass / 0 fail / 1 skip**；跳过项是仅在 POSIX 执行的大小写敏感专项。
 
 真实客户端：在隔离工作区跑过两轮 smoke（扫描先于用户消息、`memory_write` 成功、通用 `write` 被守卫拒绝、第四轮命中与呈现 id 一致、wake 不动、原工作区文件哈希未变）；归档链路在发布版上真实跑通两次（`lastArchive.by` 均为上一会话）。未覆盖的是高压力归档、steering/取消/底层重试、标记与 `session_handoff` 同消息，以及 `fallbackNotice` 的真实触发。
 
 ## 变更记录
 
 倒序，最新的在最上面。仓库本身用 git 管理（`git log` 可查），这里留一份给不看 git 的读者。
+
+### 2026-12-04（core 常驻约束 / 0.3.0）
+
+1. **问题**：core 名义上是「高置信、会改变默认行为的偏好」，实际只在用户这句话命中 trigger/aliases 时才进候选，最多 3 条、与 cache/long 共用 1800 字，注入时还被标成「可静默忽略」。所以它不是「可灵活变更的系统提示词」：persona 里的规则条款是发布时人工抄进去的静态文本，改一条 core 影响不到注入的规则。
+2. **方案**：给 core 加 `always` 标记（只有 core 可为 true）。扫描时把生效的常驻条目单独编译成一块「常驻约束（硬规则，必须遵守；不是可选背景）」，放在状态行之后、命中之前；独立预算 `maxAlwaysChars`（默认 600），不占 `maxHits` / `maxActions`，也不再参与 hits 匹配；总预算不足时只裁命中/动作，不裁常驻块。改一条常驻条目的 summary，下一回合注入文本立刻变——这才算「可变更」。
+3. **实现**：`memory_write` 新增可选布尔 `always`（非 core 传 true 在写文件前抛 `MEMORY_BAD_ARGUMENT`，非布尔值同样拒绝）；`always` 与其它字段一样写进 catalog 与正文头部 metadata；更新时未传保持原值，显式传 false 取消。`recall.js` 新增 `selectAlwaysEntries()`（zone=core、status=active、未被 supersede，按 `basePriority`↓ → 最近确认期↓ → id↑ 排序、前缀截断）与 `matchRecallEntries` 的 `excludeIds`；`buildRecallPresentation` 插常驻块并回传 `presentedAlwaysIds` / `alwaysTruncated`，状态行只在真有常驻条目时加 `always=N` / `always_truncated=1`。`store.scan()` 先编译再匹配，trace 增 `alwaysIds` / `alwaysTruncated`；`action=move` 降到 cache 时清掉标记。persona 加一句「常驻约束是硬规则，必须遵守，不是可选背景」。
+4. **保守的地方**：默认没有任何条目是常驻的，所以不标 `always` 时注入文本与 0.2.x 逐字一致（guard 的锚定断言全部原样通过）；常驻条目不进 `markInjected`、不增长 `presentCount`；`maxAlwaysChars` 只算条目行、不算块标题行。
+5. **测试**：112 tests / 111 pass / 0 fail / 1 skip（基线 101 条全过 + 新增 11 条）。新增覆盖：无关输入仍注入、非 core 拒绝且不落文件、不占 `maxHits`、不重复进 hits、按预算截断、trace 与呈现一致、更新保留标记、被取代后不常驻。既有断言只改了一条（导出表与默认配置），因为规格要求新增导出与 `maxAlwaysChars`，不改这条做不到。
+6. **未做**：条件规则（按场景触发的约束）、mgs 的 `material_layer` 落地、L0 配额与 zone index 排序保持原样。
 
 ### 2026-12-03（L0 概览与排序、zone index 同源、memory_search）
 

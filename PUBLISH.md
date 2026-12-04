@@ -1,7 +1,7 @@
-# 发布到 npm（v0.1.0）
+# 发布到 npm（v0.3.0）
 
-> 状态：包已整理为可发布形态；下面是执行步骤。GitHub 发布由你负责，npm 由你按本文操作。
-> 核实时间：2026-12-03。包名 `dsh-memory-assistant` 在 npm registry 上返回 404（未被占用）。
+> 状态：0.1.0 / 0.2.x 已发布，线上当前是 0.2.2；0.3.0 已在仓库就绪（未提交）。下面是发布与验证步骤，GitHub 发布由你负责，npm 由你按本文操作。
+> 核实时间：2026-12-04。
 
 ## 0. 发布前必须知道的
 
@@ -18,7 +18,7 @@
 npm login                 # 浏览器/OTP 登录
 npm whoami                # 确认登录身份
 cd E:\Users\lenovo\Documents\deepseek-harness\default-workspace\memory-assistant
-node --test               # 应为 93 tests / 92 pass / 1 skip / 0 fail
+node --test               # 应为 112 tests / 111 pass / 1 skip / 0 fail
 npm pack --dry-run        # 看会打进 tarball 的文件清单
 ```
 
@@ -26,7 +26,9 @@ npm pack --dry-run        # 看会打进 tarball 的文件清单
 
 `npm pack --dry-run` 里应出现：`keeper.js`、`guard.js`、`store.js`、`recall.js`、`tooling.js`、`cordis.patch.yml`、`locale/en.json`、`locale/zh.json`、`icon.svg`、`README.md`、`LICENSE`、`package.json`。不应出现 `node_modules/`、`test/`。
 
-## 2. 首次发布
+## 2. 发布
+
+`package.json` 的版本已改好（0.3.0），发布前确认工作区没有别的未预期改动，然后：
 
 ```bash
 npm publish
@@ -43,27 +45,29 @@ npm view dsh-memory-assistant version
 npm view dsh-memory-assistant dist.tarball
 ```
 
-本机已有一份 `pnpm pack` 产物：`E:\Users\lenovo\Documents\deepseek-harness\memory-agents\mem0\dist\dsh-memory-assistant-0.1.0.tgz`（12 个文件）。可以在**发布前**先用它做一次干净安装测试：
+想在**发布前**先用本地包做一次干净安装测试：`npm pack` 打出一个 `dsh-memory-assistant-0.3.0.tgz`，再用插件管理器装它：
 
 ```bash
-dsh plugin --profile desktop add "file:C:/Users/lenovo/Documents/deepseek-harness/memory-agents/mem0/dist/dsh-memory-assistant-0.1.0.tgz"
+dsh plugin --profile desktop add "file:C:/path/to/dsh-memory-assistant-0.3.0.tgz"
 ```
+
+（`mem0/dist/` 里那份 0.1.0 tgz 是历史产物，不再代表当前代码。）
 
 ## 3. 发布后本机验证
 
-在你自己的 profile 里先卸掉 link 安装，再按 npm 包装一次：
+profile 里装的是 npm 版 0.2.2，升级依赖即可（不需要先卸载）：
 
 ```bash
-dsh plugin --profile desktop remove dsh-memory-assistant   # 若当前是 link 安装
-dsh plugin --profile desktop add dsh-memory-assistant
+dsh plugin --profile desktop add dsh-memory-assistant@0.3.0
 ```
 
-重启 DSH 后检查：
+重启 DSH 后检查（重启就够，**不需要新开会话**：插件代码、`cordis.patch.yml` 的配置与 persona 都在进程启动时重新加载）：
 
-1. 插件列表出现 `dsh-memory-assistant`，状态 active；
-2. 新建会话选 **Memory Assistant** 预设；
+1. 插件列表出现 `dsh-memory-assistant`，版本 0.3.0，状态 active；
+2. 会话预设是 **Memory Assistant**（新建或打开已有会话都行，验证插件版本不需要新会话）；
 3. 首轮回复前生成 `my-memories/state.json` 与 `short-term.md`；
-4. `memory_write` / `memory_handoff` 工具可见。
+4. `memory_write` / `memory_handoff` 工具可见；
+5. 0.3.0 的关键行为：把一条 core 条目写成/改成 `always: true`，下一回合注入里出现「常驻约束（硬规则，必须遵守；不是可选背景）」块；再改它的 summary，下一回合注入文本立刻跟着变。这一步就是「可变更的系统提示词」的验收。
 
 **关于共享依赖**：`@deepseek-ai/cordis` 已按官方做法放在 `peerDependencies` + `devDependencies`（不在 `dependencies`）——宿主提供实例，插件只声明兼容范围；本机开发时装在 `node_modules` 里供测试使用。这是发布前就改好的，不靠发出去再修（npm 版本不可覆盖）。
 
@@ -78,15 +82,9 @@ npm publish
 
 ## 5. GitHub 之后要补的字段
 
-仓库建好后，在 `package.json` 补三项再发一个 patch 版本（否则 npm 页面没有仓库链接）：
+`package.json` 里已经填好 `repository` / `homepage` / `bugs` 三项（指向 `LitSamB/memory-assistant`），npm 页面会带仓库链接，不需要再补发版本。
 
-```json
-"repository": { "type": "git", "url": "git+https://github.com/<你>/<仓库>.git" },
-"homepage": "https://github.com/<你>/<仓库>#readme",
-"bugs": { "url": "https://github.com/<你>/<仓库>/issues" }
-```
-
-同时给仓库打 topic：`dsh-plugin`、`deepseek-harness`、`memory`、`memory-assistant`，便于市场扫描。
+给仓库打 topic：`dsh-plugin`、`deepseek-harness`、`memory`、`memory-assistant`，便于市场扫描。
 
 ## 6. 可选：市场收录
 

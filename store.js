@@ -7,6 +7,7 @@ import {
   cacheRetention,
   matchRecallEntries,
   parseOpenActions,
+  selectAlwaysEntries,
   selectL0Entries,
   selectRecallActions,
 } from './recall.js'
@@ -118,7 +119,7 @@ export class MemoryStore extends Service {
   _options() {
     const source = this.config
     const options = { ...DEFAULT_RECALL_OPTIONS }
-    for (const key of ['maxIndexLines', 'maxIndexBytes', 'maxCoreLines', 'maxLongLines', 'maxCacheLines', 'maxHits', 'maxSearchHits', 'maxActions', 'maxInjectChars', 'protectedAge', 'expireAge']) {
+    for (const key of ['maxIndexLines', 'maxIndexBytes', 'maxCoreLines', 'maxLongLines', 'maxCacheLines', 'maxHits', 'maxSearchHits', 'maxActions', 'maxInjectChars', 'maxAlwaysChars', 'protectedAge', 'expireAge']) {
       if (typeof source[key] === 'number' && Number.isFinite(source[key]) && source[key] >= 0) {
         options[key] = Math.floor(source[key])
       }
@@ -524,6 +525,8 @@ export class MemoryStore extends Service {
       let hits = []
       let actions = []
       let candidates = []
+      let always = []
+      let constraintsTruncated = false
       let status = 'ok'
       let error
 
@@ -538,9 +541,20 @@ export class MemoryStore extends Service {
           ...this._options(),
           includeAllActions,
         })
+        const options = { ...this._options(), currentWake }
+        // 先编译常驻块：这些条目每回合固定注入，因此不再参与 hits 匹配。
+        const selected = selectAlwaysEntries(snapshot.catalog.entries, options)
+        always = selected.entries.map(entry => ({
+          id: entry.id,
+          zone: entry.zone,
+          trigger: entry.trigger,
+          summary: entry.summary,
+          path: entry.path,
+        }))
+        constraintsTruncated = selected.truncated
         const matched = matchRecallEntries(snapshot.catalog.entries, String(input ?? ''), {
-          ...this._options(),
-          currentWake,
+          ...options,
+          excludeIds: always.map(item => item.id),
         })
         if (!isRecord(matched) || !Array.isArray(matched.terms)
           || !Array.isArray(matched.hits) || !Array.isArray(matched.candidates)) {
@@ -553,6 +567,24 @@ export class MemoryStore extends Service {
         status = 'error'
         error = errorText(cause)
       }
+
+      let result = {
+        status,
+        scanId,
+        terms,
+        hits,
+        actions,
+        currentWake,
+        indexRevision,
+        always,
+        constraintsTruncated,
+        ...(typeof ledger === 'string' && ledger !== '' ? { ledger } : {}),
+        ...(error === undefined ? {} : { error }),
+      }
+      // 消息与实际呈现 id 在同一配置、同一次预算截断中生成；常驻 id 也从这里回传，
+      // 好让 trace 记的是「实际呈现的常驻条目」而不是「扫描选出的」。
+      const presentationOptions = { ...this._options(), includeAllActions }
+      let presentation = buildRecallPresentation(result, presentationOptions)
 
       const trace = {
         type: 'memory-scan',
@@ -567,6 +599,8 @@ export class MemoryStore extends Service {
         candidates: candidates.map(hit => ({ id: hit.id, path: hit.path, zone: hit.zone, score: hit.score })),
         hits: hits.map(hit => ({ id: hit.id, path: hit.path, zone: hit.zone, score: hit.score })),
         actionIds: actions.map(action => action.id),
+        alwaysIds: presentation.presentedAlwaysIds,
+        alwaysTruncated: presentation.alwaysTruncated,
         status,
         ...(error === undefined ? {} : { error }),
       }
@@ -576,21 +610,11 @@ export class MemoryStore extends Service {
         status = 'error'
         const traceError = `扫描 trace 写入失败：${errorText(cause)}`
         error = error === undefined ? traceError : `${error}；${traceError}`
+        // 留痕失败后状态变成 error，注入文本必须按新状态重算（常驻块不再呈现）。
+        result = { ...result, status, error }
+        presentation = buildRecallPresentation(result, presentationOptions)
       }
 
-      const result = {
-        status,
-        scanId,
-        terms,
-        hits,
-        actions,
-        currentWake,
-        indexRevision,
-        ...(typeof ledger === 'string' && ledger !== '' ? { ledger } : {}),
-        ...(error === undefined ? {} : { error }),
-      }
-      // 消息与实际呈现 id 在同一配置、同一次预算截断中生成。
-      const presentation = buildRecallPresentation(result, { ...this._options(), includeAllActions })
       return { ...result, ...presentation }
     })
   }
@@ -693,6 +717,13 @@ export class MemoryStore extends Service {
       && (typeof args.basePriority !== 'number' || !Number.isFinite(args.basePriority)
         || args.basePriority < 0 || args.basePriority > 1)) {
       throw new MemoryStoreError('basePriority 必须是 0..1 的有限数值', 'MEMORY_BAD_ARGUMENT')
+    }
+    // 常驻约束只对 core 有意义：其它 zone 传 true 直接拒绝，不写任何文件。
+    if (args.always !== undefined && typeof args.always !== 'boolean') {
+      throw new MemoryStoreError('always 必须是布尔值', 'MEMORY_BAD_ARGUMENT')
+    }
+    if (args.always === true && args.zone !== 'core') {
+      throw new MemoryStoreError('always 只允许用于 core 条目（cache/long 不能常驻）', 'MEMORY_BAD_ARGUMENT')
     }
     if (args.supersedes !== undefined) {
       if (!Array.isArray(args.supersedes)) throw new MemoryStoreError('supersedes 必须是 id 数组', 'MEMORY_BAD_ARGUMENT')
@@ -827,6 +858,10 @@ export class MemoryStore extends Service {
       }
       if (existing?.lastOpenedWake !== undefined) entry.lastOpenedWake = existing.lastOpenedWake
       if (existing?.lastPresentedWake !== undefined) entry.lastPresentedWake = existing.lastPresentedWake
+      // always 标记：未传时保持原值（不默认重置），显式传 false 才取消常驻。
+      // 只在 core 生效——其它 zone 传 true 已在 _validateWriteArgs 里拒绝。
+      if (args.always === undefined ? existing?.always === true : args.always) entry.always = true
+      else delete entry.always
       // 没有 aliases 的条目永远不会被扫描命中：trigger 只有被整句复现才匹配。
       // 与其静默写进去一条死记忆，不如在这里挡住。
       if (entry.aliases.length === 0) {
@@ -922,6 +957,9 @@ export class MemoryStore extends Service {
         revision: (existing.revision ?? 0) + 1,
         status: 'active',
       }
+      // 常驻只对 core 有意义：降级到 cache 后不再每回合注入，标记随之清掉，
+      // 否则 catalog 里会留一条「非 core 却 always=true」的条目。
+      delete entry.always
       delete entry.expiredWake
       delete entry.deletedWake
       const catalog = {
