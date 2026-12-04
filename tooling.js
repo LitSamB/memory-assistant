@@ -153,8 +153,13 @@ export function createMemorySearchTool(ctx, isEligible) {
       },
       render: (_args, value) => {
         const lines = []
+        const terms = Array.isArray(value.terms) ? value.terms : []
         if (!Array.isArray(value.hits) || value.hits.length === 0) {
-          lines.push(`未命中：「${value.query}」没有匹配条目（已留痕）。可换关键词，或直接读 recall/L0.md 看索引。`)
+          // 两种「没命中」要分开说：认不出词（太泛/不在词表）与认出词但没条目匹配，
+          // 前者换说法就行，后者可换词或翻索引——混成一句会让人以为记忆里没有。
+          lines.push(terms.length === 0
+            ? `没有可检索的词：「${value.query}」里没有记忆中出现过的关键词（「记忆」「文件」「问题」这类通用词会被过滤）。换成当初记下这件事时的说法再试。`
+            : `未命中：识别到 ${terms.length} 个词（${terms.join('、')}），但没有条目匹配。可换词，或直接读 recall/L0.md 看索引。`)
         } else {
           lines.push(`命中 ${value.hits.length} 条（清醒期 ${value.wake ?? '?'}）：`)
           for (const hit of value.hits) lines.push(renderHit(hit))

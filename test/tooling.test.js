@@ -292,7 +292,14 @@ test('memory_search 只读路由、schema 合法、非目标会话拒绝，空�
   const rendered = tool.output.render({}, value)
   assert.equal(rendered.length, 1)
   assert.equal(rendered[0].type, 'text')
-  assert.match(rendered[0].text, /未命中/)
+  // 认出词但没命中：说清「识别到哪些词」，别让人以为记忆里没有。
+  assert.match(rendered[0].text, /识别到 1 个词/)
+  assert.match(rendered[0].text, /旧事/)
+  // 认不出词（太泛或不在词表）：与上一种空结果分开说。
+  const noTerms = tool.output.render({}, { query: '记忆', wake: 2, terms: [], hits: [] })
+  assert.match(noTerms[0].text, /没有可检索的词/)
+  assert.match(noTerms[0].text, /通用词/)
+  assert.doesNotMatch(noTerms[0].text, /识别到 \d+ 个词/)
 
   const withHit = tool.output.render({}, {
     query: '旧事',
