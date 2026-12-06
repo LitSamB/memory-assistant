@@ -792,6 +792,45 @@ test('常驻要用户确认才生效：写入只是待确认，用户打出「�
   assert.deepEqual(later.hits, [])
 })
 
+test('已生效的常驻规则不能原地改摘要：改内容要走「撤下 + 重新申请」', async t => {
+  const env = await fixture(t)
+  const base = {
+    ...args('core', 'frozen-rule'),
+    always: true,
+    trigger: '冻结的规则',
+    aliases: ['冻结'],
+    summary: '第一条规则',
+  }
+  await env.store.writeEntry(env.agent, base)
+  await env.store.scan(env.agent, { input: '确认常驻 frozen-rule', turn: 2, messageId: 'm-2' })
+  const before = await env.read('core/frozen-rule.md')
+
+  // 改摘要 → 拒写，文件一字未动（闸门锁的正是「借改写之名换掉已批准的规则」）。
+  await assert.rejects(
+    env.store.writeEntry(env.agent, { ...base, summary: '第二条规则' }),
+    /不能原地改摘要/,
+  )
+  await assert.rejects(
+    env.store.writeEntry(env.agent, { ...base, summary: '第二条规则' }),
+    error => error.code === 'MEMORY_ALWAYS_SUMMARY_LOCKED',
+  )
+  assert.equal(await env.read('core/frozen-rule.md'), before)
+
+  // 摘要不变、只改正文与别名 → 允许：正文进不了常驻块，属弱实质。
+  await env.store.writeEntry(env.agent, { ...base, body: '正文改了', aliases: ['冻结', '冻住'] })
+  const after = await env.read('core/frozen-rule.md')
+  assert.notEqual(after, before)
+  assert.ok(after.includes('第一条规则'))
+
+  // 传 always:false 只是登记待撤下：规则继续生效，摘要仍不可改。
+  const requested = await env.store.writeEntry(env.agent, { ...base })
+  assert.equal(requested.always, 'approved')
+  await assert.rejects(
+    env.store.writeEntry(env.agent, { ...base, summary: '第三条规则' }),
+    /不能原地改摘要/,
+  )
+})
+
 test('always 只在 core 合法，摘要超 80 字拒写，失败不落文件', async t => {
   const env = await fixture(t)
   for (const zone of ['cache', 'long']) {
@@ -860,15 +899,21 @@ test('更新不传 always 保持原状态；撤下已生效的常驻要用户确
   await env.store.writeEntry(env.agent, { ...args('core', 'keep-always'), always: true, summary: '第一版约束' })
   await env.store.scan(env.agent, { input: '确认常驻 keep-always', turn: 1, messageId: 'm-1' })
 
-  // 只改正文与 summary、不传 always：仍是已批准，注入文本跟着变。
-  await env.store.writeEntry(env.agent, { ...args('core', 'keep-always'), body: '更新后的正文', summary: '第二版约束' })
+  // 只改正文、不传 always：仍是已批准；正文不是常驻块的内容，注入文本不变。
+  await env.store.writeEntry(env.agent, { ...args('core', 'keep-always'), body: '更新后的正文', summary: '第一版约束' })
   assert.equal((await env.catalog()).entries.find(item => item.id === 'keep-always').always, true)
   const kept = await env.store.scan(env.agent, { input: '无关输入', turn: 2, messageId: 'm-2' })
   assert.deepEqual(kept.presentedAlwaysIds, ['keep-always'])
-  assert.ok(kept.message.includes('summary=第二版约束'))
+  assert.ok(kept.message.includes('summary=第一版约束'))
+
+  // 改摘要要被拒：改一条规则的文字等于换一条规则（用户得先撤下再重新申请）。
+  await assert.rejects(
+    env.store.writeEntry(env.agent, { ...args('core', 'keep-always'), summary: '第二版约束' }),
+    { code: 'MEMORY_ALWAYS_SUMMARY_LOCKED' },
+  )
 
   // 模型传 always:false 只是申请撤下：规则继续生效，状态行标 always_removal=1。
-  const requested = await env.store.writeEntry(env.agent, { ...args('core', 'keep-always'), always: false })
+  const requested = await env.store.writeEntry(env.agent, { ...args('core', 'keep-always'), always: false, summary: '第一版约束' })
   assert.equal(requested.alwaysRemoval, true)
   const still = await env.store.scan(env.agent, { input: '无关输入', turn: 3, messageId: 'm-3' })
   assert.deepEqual(still.presentedAlwaysIds, ['keep-always'])

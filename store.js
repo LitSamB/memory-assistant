@@ -942,6 +942,16 @@ export class MemoryStore extends Service {
           'MEMORY_BAD_ARGUMENT',
         )
       }
+      // 已生效的常驻规则不能原地改摘要：升格、撤下都要用户点头，改内容同样要——
+      // 否则模型可以借「改写」之名换掉一条已批准的硬规则，而账面上它一直存在。
+      // 正文（body）属弱实质：允许改，但它进不了每回合的常驻块，只在展开时读到。
+      if (existing?.always === true && existing.summary !== args.summary.trim()) {
+        throw new MemoryStoreError(
+          `已生效的常驻条目 ${existing.id} 不能原地改摘要：改一条规则的文字等于换一条规则。`
+            + `要改内容，先请用户确认「取消常驻 ${existing.id}」，改完再重新申请、由用户确认「确认常驻 ${existing.id}」`,
+          'MEMORY_ALWAYS_SUMMARY_LOCKED',
+        )
+      }
 
       let id = suppliedId
       if (id === undefined) {
