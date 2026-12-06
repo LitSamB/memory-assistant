@@ -7,46 +7,93 @@ const PATCH_PATH = /^\*\*\* (?:Add File|Update File|Delete File|Move to):\s*(.+?
 
 // 情境召回（2026-12-06）：动作发生前把「这一步有规矩」摆到模型眼前。
 // guard 只能拒绝、不能附注（DSH 插件作者指南原文：ctx.tools.guard() can only deny），
-// 所以做法是「拒绝一次」：同一 agent + 同一标签 + 同一条命令只拦一次，重试即放行。
-// 解析只认「命令位」：按 && || ; | 换行切段，段首必须是 git / npm——
-// 否则 `echo "npm publish"` 这种字符串也会被误伤（ROADMAP 里点过的风险）。
+// 所以做法是「拒绝一次」：同一 agent + 同一条规则 + 同一个动作只拦一次，重试即放行。
+//
+// 触发器分三类（类型封闭、参数开放）：
+//   command —— 命令位分段（&& || ; | 换行）后，pattern 的词按顺序出现即命中；
+//              不用正则：灾难回溯与转义都太难查，顺序包含对用户足够直观。
+//   path    —— 最小 glob（** 跨层、* 段内任意、? 单字符），只对文件类工具生效。
+//   tool    —— 工具名精确匹配。
 const SITUATION_SEGMENT = /[\r\n;]|&&|\|\||\|/g
 const SITUATION_SEEN = new Set()
 
-export function situationTagsOf(command) {
-  const text = typeof command === 'string' ? command : ''
-  const tags = []
-  for (const raw of text.split(SITUATION_SEGMENT)) {
-    const segment = raw.trim().replace(/^&\s*/, '')
-    const head = /^(?:git|npm)\b/i.exec(segment)
-    if (head === null) continue
-    const tool = head[0].toLowerCase()
-    if (tool === 'git') {
-      if (/\bcommit\b/i.test(segment)) tags.push('git-commit')
-      if (/\bpush\b/i.test(segment)) tags.push('git-push')
-    } else if (/\b(?:publish|pub)\b/i.test(segment)) {
-      tags.push('npm-publish')
-    }
-  }
-  return [...new Set(tags)]
+function tokensOf(text) {
+  return String(text).trim().split(/\s+/).filter(Boolean)
 }
 
-function situationalDenial(ctx, agent, command) {
+export function commandMatches(segment, pattern) {
+  const want = tokensOf(pattern).map(token => token.toLowerCase())
+  if (want.length === 0) return false
+  const have = tokensOf(segment).map(token => token.toLowerCase())
+  let cursor = 0
+  for (const token of have) {
+    if (token === want[cursor]) {
+      cursor += 1
+      if (cursor === want.length) return true
+    }
+  }
+  return false
+}
+
+export function globMatches(target, pattern) {
+  const source = String(pattern).replaceAll('\\', '/')
+  const text = String(target).replaceAll('\\', '/')
+  const escaped = source.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+  const rx = new RegExp(
+    '^' + escaped
+      .replace(/\*\*/g, '\u0000')
+      .replace(/\*/g, '[^/]*')
+      .replace(/\u0000/g, '.*')
+      .replace(/\?/g, '.') + '$',
+    'i',
+  )
+  return rx.test(text)
+}
+
+function situationalDenial(ctx, agent, execution, args) {
   const store = ctx?.memoryStore
   if (!store || typeof store.situationRules !== 'function') return undefined
-  const text = typeof command === 'string' ? command : ''
-  if (text.trim() === '') return undefined
-  for (const tag of situationTagsOf(text)) {
-    const rules = store.situationRules(tag)
-    if (rules.length === 0) continue
-    const key = `${agent?.id ?? ''}|${tag}|${text.trim()}`
-    if (SITUATION_SEEN.has(key)) continue
-    if (SITUATION_SEEN.size > 500) SITUATION_SEEN.clear()
-    SITUATION_SEEN.add(key)
-    const body = rules.slice(0, 5).map(item => `- ${item.summary}`).join('\n')
-    return `[situation=${tag}] 这一步有规矩要遵守，先读一遍，再重试同一条命令：\n${body}`
+  const hits = []
+  if (execution.name === 'pwsh') {
+    const command = typeof args.command === 'string' ? args.command : ''
+    const segments = command.split(SITUATION_SEGMENT).map(item => item.trim()).filter(Boolean)
+    for (const rule of store.situationRules('command')) {
+      if (segments.some(segment => commandMatches(segment, rule.match))) {
+        hits.push({ kind: 'command', rule, signature: command.trim() })
+      }
+    }
   }
-  return undefined
+  const paths = []
+  if (execution.name === 'write' || execution.name === 'edit') {
+    if (typeof args.file_path === 'string') paths.push(args.file_path)
+  }
+  if (execution.name === 'apply_patch' && typeof args.input === 'string') {
+    for (const match of args.input.matchAll(PATCH_PATH)) paths.push(match[1])
+  }
+  if (paths.length > 0) {
+    for (const rule of store.situationRules('path')) {
+      if (paths.some(item => globMatches(item, rule.match))) {
+        hits.push({ kind: 'path', rule, signature: paths.join('|') })
+      }
+    }
+  }
+  for (const rule of store.situationRules('tool')) {
+    if (rule.match.toLowerCase() === String(execution.name).toLowerCase()) {
+      hits.push({ kind: 'tool', rule, signature: String(execution.name) })
+    }
+  }
+  if (hits.length === 0) return undefined
+  if (SITUATION_SEEN.size > 500) SITUATION_SEEN.clear()
+  const fresh = hits.filter(hit => {
+    const key = `${agent?.id ?? ''}|${hit.rule.id}|${hit.signature}`
+    if (SITUATION_SEEN.has(key)) return false
+    SITUATION_SEEN.add(key)
+    return true
+  })
+  if (fresh.length === 0) return undefined
+  const body = fresh.slice(0, 5).map(hit => `- ${hit.rule.summary}`).join('\n')
+  const kinds = [...new Set(fresh.map(hit => hit.kind))].join('+')
+  return `[situation=${kinds}] 这一步有规矩要遵守，先读一遍，再重试同一条命令：\n${body}`
 }
 
 function isRecord(value) {
@@ -97,18 +144,18 @@ export function installManagedWriteGuard(ctx, isEligible) {
     if (!isEligible(agent)) return undefined
     const args = isRecord(execution.arguments) ? execution.arguments : {}
     if (execution.name === 'write' || execution.name === 'edit') {
-      return managedWriteDenial(ctx, agent, args.file_path)
+      return managedWriteDenial(ctx, agent, args.file_path) ?? situationalDenial(ctx, agent, execution, args)
     }
     if (execution.name === 'pwsh') {
-      return situationalDenial(ctx, agent, args.command)
+      return situationalDenial(ctx, agent, execution, args)
     }
-    if (execution.name !== 'apply_patch') return undefined
+    if (execution.name !== 'apply_patch') return situationalDenial(ctx, agent, execution, args)
     const input = typeof args.input === 'string' ? args.input : ''
     for (const match of input.matchAll(PATCH_PATH)) {
       const denial = managedWriteDenial(ctx, agent, match[1])
       if (denial !== undefined) return denial
     }
-    return undefined
+    return situationalDenial(ctx, agent, execution, args)
   })
 }
 

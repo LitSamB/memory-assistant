@@ -18,8 +18,44 @@ const TRACE_PATH = 'trace/memory-scan.jsonl'
 const L0_PATH = 'recall/L0.md'
 const TOMBSTONE_PATH = 'graveyard/cache-tombstones.jsonl'
 const ZONE_DIRS = { cache: 'cache', core: 'core', long: 'long-term' }
-// 情境词表（2026-12-06）：封闭集合，先小后大。模型自造标签等于自己给自己豁免，所以不给开口子。
-export const SITUATIONS = Object.freeze(['git-commit', 'git-push', 'npm-publish', 'memory-write', 'file-delete'])
+// 情境触发器（2026-12-06 改）：封闭的是**类型**（command / path / tool），参数开放——
+// 外部用户不一定用我们想得到的那几个情境，词表一封闭，覆盖不到就成了硬缺口。
+// 安全性不靠"词表小"：加触发器是"无效"而不是"豁免"，真正的豁免只有删规则，那有三格闸门锁着。
+export const SITUATION_KINDS = Object.freeze(['command', 'path', 'tool'])
+export const SITUATION_SUGAR = Object.freeze({
+  'git-commit': { kind: 'command', match: 'git commit' },
+  'git-push': { kind: 'command', match: 'git push' },
+  'npm-publish': { kind: 'command', match: 'npm publish' },
+  'memory-write': { kind: 'tool', match: 'memory_write' },
+})
+
+function normalizeSituation(value, where) {
+  if (typeof value === 'string') {
+    const sugar = SITUATION_SUGAR[value.trim()]
+    if (sugar === undefined) {
+      throw new MemoryStoreError(
+        `${where} 里的情境名 ${JSON.stringify(value)} 不认识。内置快捷名只有 ${Object.keys(SITUATION_SUGAR).join(' / ')}；`
+          + '自己的情境请写成 { kind: "command" | "path" | "tool", match: "..." }',
+        'MEMORY_BAD_ARGUMENT',
+      )
+    }
+    return { ...sugar }
+  }
+  if (!isRecord(value)) {
+    throw new MemoryStoreError(`${where} 的每一项必须是快捷名字符串或 { kind, match }`, 'MEMORY_BAD_ARGUMENT')
+  }
+  const kind = typeof value.kind === 'string' ? value.kind.trim() : ''
+  if (!SITUATION_KINDS.includes(kind)) {
+    throw new MemoryStoreError(
+      `${where} 的 kind 只能是 ${SITUATION_KINDS.join(' / ')}，收到 ${JSON.stringify(value.kind)}`,
+      'MEMORY_BAD_ARGUMENT',
+    )
+  }
+  const match = typeof value.match === 'string' ? value.match.trim() : ''
+  if (match === '') throw new MemoryStoreError(`${where} 的 match 不能为空`, 'MEMORY_BAD_ARGUMENT')
+  if (match.length > 120) throw new MemoryStoreError(`${where} 的 match 不能超过 120 字`, 'MEMORY_BAD_ARGUMENT')
+  return { kind, match }
+}
 const SAFE_ID = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/
 /** 期志正文里的「第 N 期」段落头（阿拉伯数字或中文数字）。 */
 const PERIOD_SECTION = /^\s*第\s*[0-9一二三四五六七八九十百]+\s*期/
@@ -348,23 +384,23 @@ export class MemoryStore extends Service {
   }
 
   // 情境召回要在工具执行前同步判定，而 catalog 读取是异步的，所以每次读 catalog 顺手
-  // 刷一份 tag -> 规则 的同步索引；写路径也会读 catalog，索引跟着更新。
+  // 刷一份 kind -> [{id, summary, match}] 的同步索引；写路径也会读 catalog，索引跟着更新。
   _indexSituations(entries) {
-    const index = new Map()
+    const index = new Map(SITUATION_KINDS.map(kind => [kind, []]))
     for (const entry of entries) {
       if (entry.status !== 'active' || !Array.isArray(entry.situations)) continue
-      for (const tag of entry.situations) {
-        if (!SITUATIONS.includes(tag)) continue
-        if (!index.has(tag)) index.set(tag, [])
-        index.get(tag).push({ id: entry.id, summary: entry.summary })
+      for (const trigger of entry.situations) {
+        if (!isRecord(trigger) || !SITUATION_KINDS.includes(trigger.kind)) continue
+        if (typeof trigger.match !== 'string' || trigger.match === '') continue
+        index.get(trigger.kind).push({ id: entry.id, summary: entry.summary, kind: trigger.kind, match: trigger.match })
       }
     }
     this._situationIndex = index
   }
 
-  /** 同步读取某情境下的规则；guard 是同步的，不能 await。 */
-  situationRules(tag) {
-    const found = this._situationIndex?.get(tag)
+  /** 同步读取某一类触发器下的规则；guard 是同步的，不能 await。 */
+  situationRules(kind) {
+    const found = this._situationIndex?.get(kind)
     return Array.isArray(found) ? found.map(item => ({ ...item })) : []
   }
 
@@ -1009,21 +1045,20 @@ export class MemoryStore extends Service {
       }
       if (existing?.lastOpenedWake !== undefined) entry.lastOpenedWake = existing.lastOpenedWake
       if (existing?.lastPresentedWake !== undefined) entry.lastPresentedWake = existing.lastPresentedWake
-      // 情境标签：封闭词表，写入时校验。不传就沿用原值（与 always 一样，更新不该默默清掉）。
+      // 情境触发器：类型封闭、参数开放。不传就沿用原值（更新不该默默清掉触发器）。
       if (args.situations !== undefined) {
         if (!Array.isArray(args.situations)) {
-          throw new MemoryStoreError('situations 必须是字符串数组', 'MEMORY_BAD_ARGUMENT')
+          throw new MemoryStoreError('situations 必须是数组', 'MEMORY_BAD_ARGUMENT')
         }
-        const wanted = [...new Set(args.situations.map(value => (typeof value === 'string' ? value.trim() : '')))]
-          .filter(value => value !== '')
-        const unknown = wanted.find(tag => !SITUATIONS.includes(tag))
-        if (unknown !== undefined) {
-          throw new MemoryStoreError(
-            `未知情境标签：${unknown}。取值只能是 ${SITUATIONS.join(' / ')}（封闭词表，模型不能自造）`,
-            'MEMORY_BAD_ARGUMENT',
-          )
-        }
-        if (wanted.length > 0) entry.situations = wanted
+        const wanted = args.situations.map(value => normalizeSituation(value, 'situations'))
+        const seen = new Set()
+        const unique = wanted.filter(item => {
+          const key = `${item.kind}\u0000${item.match}`
+          if (seen.has(key)) return false
+          seen.add(key)
+          return true
+        })
+        if (unique.length > 0) entry.situations = unique
         else delete entry.situations
       } else if (Array.isArray(existing?.situations)) {
         entry.situations = existing.situations

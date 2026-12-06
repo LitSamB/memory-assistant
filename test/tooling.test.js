@@ -336,25 +336,35 @@ test('memory_write output.render 不额外调用模型，只渲染机器结果',
   assert.match(rendered[0].text, /cache-entry/)
 })
 
-test('情境召回：pwsh 命中情境时拒绝一次，同一命令重试即放行', () => {
+test('情境召回：命令/路径/工具三类触发器各拦一次，重试即放行', () => {
   const env = guardFixture()
   const rules = {
-    'git-commit': [{ id: 'ask-before-commit', summary: '提交前先问注释怎么写' }],
-    'npm-publish': [{ id: 'user-publishes', summary: '发布由用户本人做' }],
+    command: [
+      { id: 'ask-before-commit', summary: '提交前先问注释怎么写', match: 'git commit' },
+      { id: 'custom-publish', summary: '用 pnpm 发布也要先问', match: 'pnpm publish' },
+    ],
+    path: [{ id: 'env-guard', summary: '改 .env 之前先确认', match: '**/.env*' }],
+    tool: [{ id: 'plugin-careful', summary: '装插件前先看源码', match: 'plugin_manager' }],
   }
-  env.ctx.memoryStore.situationRules = tag => rules[tag] ?? []
-  const call = command => env.guard({ name: 'pwsh', agent: env.agent, arguments: { command } })
+  env.ctx.memoryStore.situationRules = kind => rules[kind] ?? []
+  const run = (name, args) => env.guard({ name, agent: env.agent, arguments: args })
 
+  // 命令：顺序包含即命中（中间夹 flag 也算），同一条命令第二次放行。
   const commit = 'git -C repo commit -m "situations-probe"'
-  const first = call(commit)
-  assert.match(first, /situation=git-commit/)
-  assert.match(first, /提交前先问注释怎么写/)
-  // 同一条命令第二次放行：拦一次是为了让它读规则，不是禁止。
-  assert.equal(call(commit), undefined)
+  assert.match(run('pwsh', { command: commit }), /situation=command/)
+  assert.equal(run('pwsh', { command: commit }), undefined, '同一条命令第二次应放行')
+  assert.equal(run('pwsh', { command: 'echo npm publish' }), undefined, '子串误伤：echo 里提到不该拦')
 
-  assert.match(call('npm publish --access public'), /situation=npm-publish/)
-  assert.equal(call('git status'), undefined)
-  assert.equal(call('echo npm publish'), undefined, '子串误伤：echo 里提到不该拦')
+  // 自定义命令（用户自己的包管理器）也能命中。
+  assert.match(run('pwsh', { command: 'pnpm -w publish --tag next' }), /用 pnpm 发布也要先问/)
+
+  // 路径：文件类工具按 glob 命中；不相干的路径不管。
+  assert.match(run('write', { file_path: '/x/app/.env.local' }), /改 \.env 之前先确认/)
+  assert.equal(run('write', { file_path: '/x/app/src/index.js' }), undefined)
+
+  // 工具名：精确匹配。
+  assert.match(run('plugin_manager', { action: 'list_plugins' }), /装插件前先看源码/)
+
   // 与情境无关的工具不受影响。
-  assert.equal(env.guard({ name: 'write', agent: env.agent, arguments: { file_path: 'a.txt' } }), undefined)
+  assert.equal(run('session_handoff', {}), undefined)
 })
