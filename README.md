@@ -72,7 +72,28 @@ Memory Assistant 是一个 DeepSeek Harness 记忆型预设插件。它把记忆
 - 生效条件与 core 其它语义一致：`status=active`、未被 `supersedes` 取代。被取代的条目不再常驻（但仍可作为普通命中出现，带 `supersededBy`）；`action=move` 把 core 降到 cache 时标记会被清掉。
 - 留痕：`memory-scan` trace 增 `alwaysIds`（实际呈现的常驻 id）与 `alwaysTruncated`，与 `presentedHitIds` 并列。
 - 更新已有条目时未传 `always` 保持原状态（已批准仍是已批准、待确认仍是待确认）；显式传 `false` 只是申请撤下，等用户确认。
+- **改内容也要过闸门**（0.4.0）：已生效（`always: true`）的条目**不能原地改摘要**——改一段条文与换一条规则效果相同，写入直接拒（`MEMORY_ALWAYS_SUMMARY_LOCKED`）。要改就走「取消常驻 → 重新申请 → 确认常驻」三步。`body` 不受限：它进不了每回合的常驻块，只在展开时读到。
 - 升级说明：这是 0.3.0 的行为；装上新版本后**重启 DSH 即可生效**（`cordis.patch.yml` 的配置与 persona 同理），不需要新开会话。
+
+### 情境召回（`situations`，0.4.0）
+
+有些规矩只在**动作**发生时该出现——「提交前先问注释怎么写」「发布由用户本人做」。它们平时不在用户的话里，关键词召回够不着。
+
+条目可以带 `situations`：一组**触发器**。类型封闭、参数开放：
+
+| 触发器 | 写法 | 匹配方式 |
+|---|---|---|
+| 命令 | `{ kind: 'command', match: 'git commit' }` | 命令按 `&&` `\|\|` `;` `\|` 换行分段后，在段内**按顺序出现**即命中（`git -C x commit` 也能命中 `git commit`）；不是正则 |
+| 路径 | `{ kind: 'path', match: '**/.env*' }` | 最小 glob（`**` 跨层、`*` 段内任意、`?` 单字符），只对 `write` / `edit` / `apply_patch` 生效 |
+| 工具 | `{ kind: 'tool', match: 'plugin_manager' }` | 工具名精确匹配 |
+
+内置快捷名只是糖：`git-commit` / `git-push` / `npm-publish` / `memory-write`（写入时展开成触发器）。
+
+**注入形态**：命中时**拒绝一次**，拒绝文案就是该情境下规则的摘要；同一 agent + 同一条规则 + 同一个动作只拦一次，重试即放行。这不是禁止，是让它在动作之前读一遍。宿主只提供「拒绝」，不提供「放行 + 附注」（`ctx.tools.guard()` can only deny），而 `agent.inject()` 要到下一个模型步才生效——所以「拦一次」是唯一能在**动作执行前**提示的形态。
+
+**为什么不做固定词表**：外部用户不一定用我们想得到的那几类，词表一封闭，覆盖不到就成了硬缺口。安全性不靠词表大小——加触发器最多是「无效」，不是「豁免」；真正的豁免只有删规则或改规则，那由常驻的三格闸门锁着。
+
+**覆盖边界**：只解析 `pwsh` 的工具调用命令与文件类工具的路径；不覆盖 shell 别名、脚本内部的间接调用，也不承诺拦截其它写文件通道。
 
 ### 召回匹配口径
 
@@ -212,16 +233,23 @@ node --check tooling.js
 - 索引与召回：`supersedes` 降权/沉底/命中行标注、宽窗口合取、L0 分区配额与指针行、`confirmedAt` 排序、zone index 与 L0 同源、`memory_search` 只读且不改计数。
 - 交接与归档：`memory_handoff` 的注册闸门/每会话一次/owner 限制、标记必须位于最后一行、两类归档维护、墓碑删除与 deleted 状态、`unverified` 兜底告警。
 - 扫描：首回合与后续 action、实际呈现 ids、空文本/纯附件、命中与错误的区分。
-- 常驻约束：`always` 仅 core 合法（非 core 与非布尔值在写文件前拒绝）、写入只登记待确认、用户打「确认常驻 <id>」当回合转正、撤下要用户打「取消常驻 <id>」、未批准的待确认可直接取消、`move` 与 `supersedes` 不能绕过确认搬走常驻、批准后无关输入仍注入、不重复进 hits、不占 `maxHits`、超 `maxAlwaysChars` 按序截断与 `always_truncated=1`、trace 的 `alwaysIds`/`alwaysPromoted`/`alwaysRemoved` 与呈现一致、摘要超 80 字拒写、条数超上限拒写、预算不足拒写且不落文件。
+- 常驻约束：`always` 仅 core 合法（非 core 与非布尔值在写文件前拒绝）、写入只登记待确认、用户打「确认常驻 <id>」当回合转正、撤下要用户打「取消常驻 <id>」、未批准的待确认可直接取消、`move` 与 `supersedes` 不能绕过确认搬走常驻、已生效条目不能原地改摘要（`MEMORY_ALWAYS_SUMMARY_LOCKED`）、批准后无关输入仍注入、不重复进 hits、不占 `maxHits`、超 `maxAlwaysChars` 按序截断与 `always_truncated=1`、trace 的 `alwaysIds`/`alwaysPromoted`/`alwaysRemoved` 与呈现一致、摘要超 80 字拒写、条数超上限拒写、预算不足拒写且不落文件。
+- 情境召回：三类触发器各拦一次、同一动作第二次放行、`echo "npm publish"` 之类子串不误伤、自定义命令（`pnpm publish`）与路径 glob 能命中、未知 `kind`/空 `match`/不认识的快捷名拒写、不传 `situations` 沿用旧值。
 - 守卫与依赖边界：Windows 大小写路径守卫、`opened/cited` 不确认、扫描与维护不发起额外 LLM 请求。
 
-当前 Windows 开发验证结果为 **113 tests / 112 pass / 0 fail / 1 skip**；跳过项是仅在 POSIX 执行的大小写敏感专项。
+当前 Windows 开发验证结果为 **116 tests / 115 pass / 0 fail / 1 skip**；跳过项是仅在 POSIX 执行的大小写敏感专项。
 
 真实客户端：在隔离工作区跑过两轮 smoke（扫描先于用户消息、`memory_write` 成功、通用 `write` 被守卫拒绝、第四轮命中与呈现 id 一致、wake 不动、原工作区文件哈希未变）；归档链路在发布版上真实跑通两次（`lastArchive.by` 均为上一会话）。未覆盖的是高压力归档、steering/取消/底层重试、标记与 `session_handoff` 同消息，以及 `fallbackNotice` 的真实触发。
 
 ## 变更记录
 
 倒序，最新的在最上面。仓库本身用 git 管理（`git log` 可查），这里留一份给不看 git 的读者。
+
+### 2026-12-06（情境召回 + 常驻内容闸门 / 0.4.0）
+
+1. **情境召回**：条目新增可选 `situations` 触发器（command / path / tool 三类，参数开放），工具执行前命中就**拒绝一次**并给出该情境的规则摘要，重试放行。解决的问题是「规矩只在动作发生时才该出现」——git 提交前问注释、发布由用户本人做，这类规则平时不在用户的话里，关键词召回够不着。只拦一次而不是禁止：`ctx.tools.guard()` 只能拒绝、不能附注，`agent.inject()` 又要到下一个模型步才生效，所以「拦一次」是唯一能在动作执行前提示的形态。**未完全测试**：只覆盖 `pwsh` 命令与文件类工具路径，别名与脚本间接调用不在覆盖内。
+2. **常驻内容闸门**：已生效的 `always` 条目不能原地改摘要（`MEMORY_ALWAYS_SUMMARY_LOCKED`），要改走「取消常驻 → 重新申请 → 确认常驻」。此前闸门只锁了升格与撤下，改内容不用——于是模型可以借「改写」之名把一条已批准的硬规则换成另一条，而账面上它一直存在。`body` 不受限（进不了每回合的常驻块）。
+3. **测试**：116 tests / 115 pass / 0 fail / 1 skip。
 
 ### 2026-12-04（常驻预算、写入门禁与用户确认 / 0.3.2）
 
