@@ -335,3 +335,26 @@ test('memory_write output.render 不额外调用模型，只渲染机器结果',
   assert.equal(rendered[0].type, 'text')
   assert.match(rendered[0].text, /cache-entry/)
 })
+
+test('情境召回：pwsh 命中情境时拒绝一次，同一命令重试即放行', () => {
+  const env = guardFixture()
+  const rules = {
+    'git-commit': [{ id: 'ask-before-commit', summary: '提交前先问注释怎么写' }],
+    'npm-publish': [{ id: 'user-publishes', summary: '发布由用户本人做' }],
+  }
+  env.ctx.memoryStore.situationRules = tag => rules[tag] ?? []
+  const call = command => env.guard({ name: 'pwsh', agent: env.agent, arguments: { command } })
+
+  const commit = 'git -C repo commit -m "situations-probe"'
+  const first = call(commit)
+  assert.match(first, /situation=git-commit/)
+  assert.match(first, /提交前先问注释怎么写/)
+  // 同一条命令第二次放行：拦一次是为了让它读规则，不是禁止。
+  assert.equal(call(commit), undefined)
+
+  assert.match(call('npm publish --access public'), /situation=npm-publish/)
+  assert.equal(call('git status'), undefined)
+  assert.equal(call('echo npm publish'), undefined, '子串误伤：echo 里提到不该拦')
+  // 与情境无关的工具不受影响。
+  assert.equal(env.guard({ name: 'write', agent: env.agent, arguments: { file_path: 'a.txt' } }), undefined)
+})

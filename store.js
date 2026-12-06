@@ -18,6 +18,8 @@ const TRACE_PATH = 'trace/memory-scan.jsonl'
 const L0_PATH = 'recall/L0.md'
 const TOMBSTONE_PATH = 'graveyard/cache-tombstones.jsonl'
 const ZONE_DIRS = { cache: 'cache', core: 'core', long: 'long-term' }
+// 情境词表（2026-12-06）：封闭集合，先小后大。模型自造标签等于自己给自己豁免，所以不给开口子。
+export const SITUATIONS = Object.freeze(['git-commit', 'git-push', 'npm-publish', 'memory-write', 'file-delete'])
 const SAFE_ID = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/
 /** 期志正文里的「第 N 期」段落头（阿拉伯数字或中文数字）。 */
 const PERIOD_SECTION = /^\s*第\s*[0-9一二三四五六七八九十百]+\s*期/
@@ -127,6 +129,7 @@ export class MemoryStore extends Service {
     super(ctx, 'memoryStore')
     this.config = isRecord(config) ? { ...config } : {}
     this._tail = Promise.resolve()
+    this._situationIndex = new Map()
   }
 
   _options() {
@@ -330,15 +333,39 @@ export class MemoryStore extends Service {
   async _readCatalog(agent, { persist = true } = {}) {
     const snapshot = await this._snapshot(agent, CATALOG_PATH)
     if (snapshot.content !== undefined) {
-      return { ...snapshot, catalog: this._parseCatalog(snapshot.content) }
+      const catalog = this._parseCatalog(snapshot.content)
+      this._indexSituations(catalog.entries)
+      return { ...snapshot, catalog }
     }
 
     const entries = await this._legacyEntries(agent)
     const catalog = { schema: 1, indexRevision: 1, entries }
+    this._indexSituations(catalog.entries)
     if (!persist) return { ...snapshot, catalog }
     await this._commit(agent, [{ path: CATALOG_PATH, text: jsonText(catalog) }])
     const written = await this._snapshot(agent, CATALOG_PATH)
     return { ...written, catalog }
+  }
+
+  // 情境召回要在工具执行前同步判定，而 catalog 读取是异步的，所以每次读 catalog 顺手
+  // 刷一份 tag -> 规则 的同步索引；写路径也会读 catalog，索引跟着更新。
+  _indexSituations(entries) {
+    const index = new Map()
+    for (const entry of entries) {
+      if (entry.status !== 'active' || !Array.isArray(entry.situations)) continue
+      for (const tag of entry.situations) {
+        if (!SITUATIONS.includes(tag)) continue
+        if (!index.has(tag)) index.set(tag, [])
+        index.get(tag).push({ id: entry.id, summary: entry.summary })
+      }
+    }
+    this._situationIndex = index
+  }
+
+  /** 同步读取某情境下的规则；guard 是同步的，不能 await。 */
+  situationRules(tag) {
+    const found = this._situationIndex?.get(tag)
+    return Array.isArray(found) ? found.map(item => ({ ...item })) : []
   }
 
   _legacyPath(raw, zone) {
@@ -982,6 +1009,25 @@ export class MemoryStore extends Service {
       }
       if (existing?.lastOpenedWake !== undefined) entry.lastOpenedWake = existing.lastOpenedWake
       if (existing?.lastPresentedWake !== undefined) entry.lastPresentedWake = existing.lastPresentedWake
+      // 情境标签：封闭词表，写入时校验。不传就沿用原值（与 always 一样，更新不该默默清掉）。
+      if (args.situations !== undefined) {
+        if (!Array.isArray(args.situations)) {
+          throw new MemoryStoreError('situations 必须是字符串数组', 'MEMORY_BAD_ARGUMENT')
+        }
+        const wanted = [...new Set(args.situations.map(value => (typeof value === 'string' ? value.trim() : '')))]
+          .filter(value => value !== '')
+        const unknown = wanted.find(tag => !SITUATIONS.includes(tag))
+        if (unknown !== undefined) {
+          throw new MemoryStoreError(
+            `未知情境标签：${unknown}。取值只能是 ${SITUATIONS.join(' / ')}（封闭词表，模型不能自造）`,
+            'MEMORY_BAD_ARGUMENT',
+          )
+        }
+        if (wanted.length > 0) entry.situations = wanted
+        else delete entry.situations
+      } else if (Array.isArray(existing?.situations)) {
+        entry.situations = existing.situations
+      }
       // 升格要用户点头；撤下也一样——模型只能申请，不能自己把硬规则撤掉。
       const wantsAlways = args.always === undefined
         ? (existing?.always === true || existing?.alwaysPending === true || existing?.alwaysRemovalPending === true)

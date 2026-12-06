@@ -831,6 +831,37 @@ test('已生效的常驻规则不能原地改摘要：改内容要走「撤下 +
   )
 })
 
+test('situations：封闭词表校验、不传沿用旧值、可按标签同步取规则', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, { ...args('core', 'sit-rule'), situations: ['git-commit', 'git-commit'] })
+  assert.deepEqual(
+    (await env.catalog()).entries.find(item => item.id === 'sit-rule').situations,
+    ['git-commit'],
+  )
+
+  // 读一次 catalog，同步索引就有了（guard 必须有同步读法）。
+  await env.store.scan(env.agent, { input: '无关输入', turn: 1, messageId: 'm-1' })
+  assert.deepEqual(env.store.situationRules('git-commit'), [{ id: 'sit-rule', summary: 'core summary' }])
+  assert.deepEqual(env.store.situationRules('npm-publish'), [])
+
+  // 封闭词表：自造标签、非数组都被拒。
+  await assert.rejects(
+    env.store.writeEntry(env.agent, { ...args('core', 'sit-bad'), situations: ['rm-rf'] }),
+    /未知情境标签/,
+  )
+  await assert.rejects(
+    env.store.writeEntry(env.agent, { ...args('core', 'sit-bad'), situations: 'git-commit' }),
+    /必须是字符串数组/,
+  )
+
+  // 不传 situations 时沿用旧值（更新不该默默清掉标签）。
+  await env.store.writeEntry(env.agent, { ...args('core', 'sit-rule'), body: '新正文' })
+  assert.deepEqual(
+    (await env.catalog()).entries.find(item => item.id === 'sit-rule').situations,
+    ['git-commit'],
+  )
+})
+
 test('always 只在 core 合法，摘要超 80 字拒写，失败不落文件', async t => {
   const env = await fixture(t)
   for (const zone of ['cache', 'long']) {

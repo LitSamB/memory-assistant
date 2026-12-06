@@ -5,6 +5,50 @@ import { isAbsolute, relative, resolve } from 'node:path'
 const MANAGED_DIRS = new Set(['cache', 'core', 'long-term', 'recall'])
 const PATCH_PATH = /^\*\*\* (?:Add File|Update File|Delete File|Move to):\s*(.+?)\s*$/gim
 
+// 情境召回（2026-12-06）：动作发生前把「这一步有规矩」摆到模型眼前。
+// guard 只能拒绝、不能附注（DSH 插件作者指南原文：ctx.tools.guard() can only deny），
+// 所以做法是「拒绝一次」：同一 agent + 同一标签 + 同一条命令只拦一次，重试即放行。
+// 解析只认「命令位」：按 && || ; | 换行切段，段首必须是 git / npm——
+// 否则 `echo "npm publish"` 这种字符串也会被误伤（ROADMAP 里点过的风险）。
+const SITUATION_SEGMENT = /[\r\n;]|&&|\|\||\|/g
+const SITUATION_SEEN = new Set()
+
+export function situationTagsOf(command) {
+  const text = typeof command === 'string' ? command : ''
+  const tags = []
+  for (const raw of text.split(SITUATION_SEGMENT)) {
+    const segment = raw.trim().replace(/^&\s*/, '')
+    const head = /^(?:git|npm)\b/i.exec(segment)
+    if (head === null) continue
+    const tool = head[0].toLowerCase()
+    if (tool === 'git') {
+      if (/\bcommit\b/i.test(segment)) tags.push('git-commit')
+      if (/\bpush\b/i.test(segment)) tags.push('git-push')
+    } else if (/\b(?:publish|pub)\b/i.test(segment)) {
+      tags.push('npm-publish')
+    }
+  }
+  return [...new Set(tags)]
+}
+
+function situationalDenial(ctx, agent, command) {
+  const store = ctx?.memoryStore
+  if (!store || typeof store.situationRules !== 'function') return undefined
+  const text = typeof command === 'string' ? command : ''
+  if (text.trim() === '') return undefined
+  for (const tag of situationTagsOf(text)) {
+    const rules = store.situationRules(tag)
+    if (rules.length === 0) continue
+    const key = `${agent?.id ?? ''}|${tag}|${text.trim()}`
+    if (SITUATION_SEEN.has(key)) continue
+    if (SITUATION_SEEN.size > 500) SITUATION_SEEN.clear()
+    SITUATION_SEEN.add(key)
+    const body = rules.slice(0, 5).map(item => `- ${item.summary}`).join('\n')
+    return `[situation=${tag}] 这一步有规矩要遵守，先读一遍，再重试同一条命令：\n${body}`
+  }
+  return undefined
+}
+
 function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -54,6 +98,9 @@ export function installManagedWriteGuard(ctx, isEligible) {
     const args = isRecord(execution.arguments) ? execution.arguments : {}
     if (execution.name === 'write' || execution.name === 'edit') {
       return managedWriteDenial(ctx, agent, args.file_path)
+    }
+    if (execution.name === 'pwsh') {
+      return situationalDenial(ctx, agent, args.command)
     }
     if (execution.name !== 'apply_patch') return undefined
     const input = typeof args.input === 'string' ? args.input : ''
