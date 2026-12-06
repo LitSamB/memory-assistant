@@ -282,6 +282,17 @@ export class MemoryStore extends Service {
         // 回滚只能撤销“本次写入产生的这个版本”，不能碰之后的并发版本。
         completed.push({ change, writtenVersion: outcome?.version })
       }
+      // 情境召回要在工具执行前同步判定（guard 是同步的），而写入路径读的是「写之前」的
+      // catalog：不在这里重建索引，刚写完的规矩就得等下一次 catalog 读才生效——用户当场
+      // 加完规矩、当场做那个动作会漏拦一次（2026-12-06 / 第 7 期实测复现）。
+      for (const change of changes) {
+        if (change.path !== CATALOG_PATH) continue
+        try {
+          this._indexSituations(this._parseCatalog(change.text).entries)
+        } catch {
+          // 坏 JSON 交给读路径报错；写入本身已经成功，不在这里改判。
+        }
+      }
       return snapshots
     } catch (cause) {
       const rollbackErrors = []

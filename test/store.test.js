@@ -845,7 +845,16 @@ test('situations：类型封闭参数开放、不传沿用旧值、可按 kind �
     { kind: 'command', match: 'pnpm publish' },
   ])
 
-  // 读一次 catalog，同步索引就有了（guard 必须有同步读法）。
+  // 写完就该有：不等下一次 catalog 读（0.4.1 修的就是这个窗口）。
+  assert.deepEqual(env.store.situationRules('command'), [
+    { id: 'sit-rule', summary: 'core summary', kind: 'command', match: 'git commit' },
+    { id: 'sit-rule', summary: 'core summary', kind: 'command', match: 'pnpm publish' },
+  ])
+  assert.deepEqual(env.store.situationRules('path'), [
+    { id: 'sit-rule', summary: 'core summary', kind: 'path', match: '**/.env*' },
+  ])
+
+  // 再读一次 catalog 也不该变（幂等）。
   await env.store.scan(env.agent, { input: '无关输入', turn: 1, messageId: 'm-1' })
   assert.deepEqual(env.store.situationRules('command'), [
     { id: 'sit-rule', summary: 'core summary', kind: 'command', match: 'git commit' },
@@ -879,6 +888,22 @@ test('situations：类型封闭参数开放、不传沿用旧值、可按 kind �
     (await env.catalog()).entries.find(item => item.id === 'sit-rule').situations.length,
     3,
   )
+})
+
+test('situations：更新里新加的触发器，写完立刻能被同步索引读到（0.4.1 刷新窗口）', async t => {
+  const env = await fixture(t)
+  await env.store.writeEntry(env.agent, args('cache', 'sit-live'))
+  assert.deepEqual(env.store.situationRules('tool'), [])
+
+  await env.store.writeEntry(env.agent, {
+    ...args('cache', 'sit-live'),
+    situations: [{ kind: 'tool', match: 'pwsh' }],
+  })
+  // 关键：没有 scan()、没有第二次读 catalog——写完这一刻就该生效，
+  // 否则「用户刚加完规矩、当场做那个动作」会漏拦一次。
+  assert.deepEqual(env.store.situationRules('tool'), [
+    { id: 'sit-live', summary: 'cache summary', kind: 'tool', match: 'pwsh' },
+  ])
 })
 
 test('always 只在 core 合法，摘要超 80 字拒写，失败不落文件', async t => {
