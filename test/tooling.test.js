@@ -221,6 +221,11 @@ test('memory_write parameters/output 按 action 声明必填字段且仅使用�
   assert.deepEqual(confirm.required, ['action', 'id'])
   assert.deepEqual(move.properties.action.enum, ['move'])
   assert.deepEqual(move.required, ['action', 'id', 'zone'])
+  const { situations } = tool.parameters.properties
+  assert.equal(situations.type, 'array')
+  assert.deepEqual(situations.items.oneOf[0].enum, ['git-commit', 'git-push', 'npm-publish', 'memory-write'])
+  assert.deepEqual(situations.items.oneOf[1].properties.kind.enum, ['command', 'path', 'tool'])
+  assert.deepEqual(situations.items.oneOf[1].required, ['kind', 'match'])
   assertHostSchemaSubset(tool.parameters, 'parameters')
   assertHostSchemaSubset(tool.output.schema, 'output.schema')
 })
@@ -270,6 +275,23 @@ test('memory_write execute 省略 action 时写入，并拒绝所有非 write/co
   }
   assert.equal(calls.write.length, 1)
   assert.equal(calls.confirm.length, 0)
+})
+
+test('memory_write 把 situations 原样交给存储：快捷名/触发器/空数组清空都透传', async () => {
+  const { agent, calls, ctx } = fixture()
+  const tool = createMemoryWriteTool(ctx, () => true)
+
+  await tool.execute({ ...writeArgs('with-trigger'), situations: [{ kind: 'command', match: 'git commit' }] }, { agent })
+  assert.deepEqual(calls.write.at(-1).situations, [{ kind: 'command', match: 'git commit' }])
+
+  await tool.execute({ ...writeArgs('with-sugar'), situations: ['git-commit', 'memory-write'] }, { agent })
+  assert.deepEqual(calls.write.at(-1).situations, ['git-commit', 'memory-write'])
+
+  await tool.execute({ ...writeArgs('clear'), situations: [] }, { agent })
+  assert.deepEqual(calls.write.at(-1).situations, [])
+
+  await tool.execute(writeArgs('keep'), { agent })
+  assert.equal(Object.hasOwn(calls.write.at(-1), 'situations'), false)
 })
 
 test('memory_search 只读路由、schema 合法、非目标会话拒绝，空命中也有提示', async () => {

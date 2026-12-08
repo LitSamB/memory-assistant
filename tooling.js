@@ -284,7 +284,7 @@ export function createMemoryWriteTool(ctx, isEligible, hooks = {}) {
   }
   return {
     name: 'memory_write',
-    description: 'Write or update a managed long-term, cache, or core memory with a reuse trigger and source, or explicitly confirm reuse of an existing memory. action=move demotes an entry into cache (only long → cache and core → cache are allowed), letting it decay with cache lifetime — a demoted entry is gone after about five wakes unless reconfirmed. The body holds only the entry text: the store prepends the title and summary and appends the source, and strips duplicated copies. period-log accepts at most 3 「第 N 期」 sections. A core entry with always=true is injected every turn as a standing constraint instead of waiting for a keyword match. The plugin validates the entry and synchronizes all indexes. Use zone=core only for an explicit durable user preference or an independently verified stable fact. Do not use this tool for routine chat or to report memory operations.',
+    description: 'Write or update a managed long-term, cache, or core memory with a reuse trigger and source, or explicitly confirm reuse of an existing memory. An entry may also carry action triggers (situations) that make it fire before a matching tool call instead of waiting for a keyword: the call is denied once with this entry\'s summary and passes on retry. action=move demotes an entry into cache (only long → cache and core → cache are allowed), letting it decay with cache lifetime — a demoted entry is gone after about five wakes unless reconfirmed. The body holds only the entry text: the store prepends the title and summary and appends the source, and strips duplicated copies. period-log accepts at most 3 「第 N 期」 sections. A core entry with always=true is injected every turn as a standing constraint instead of waiting for a keyword match. The plugin validates the entry and synchronizes all indexes. Use zone=core only for an explicit durable user preference or an independently verified stable fact. Do not use this tool for routine chat or to report memory operations.',
     parameters: {
       type: 'object',
       properties: {
@@ -300,6 +300,24 @@ export function createMemoryWriteTool(ctx, isEligible, hooks = {}) {
         source: { type: 'string', description: 'Observable origin, such as session id, turn range, or verified file. Required for write; non-empty, at most 2000 characters.' },
         aliases: { type: 'array', items: { type: 'string' }, description: 'Optional exact terms and aliases used by the offline matcher. At most 24 non-empty strings of 200 characters each.' },
         basePriority: { type: 'number', description: 'Optional initial cache priority from 0 to 1; defaults to 0.5. The store enforces the range.' },
+        situations: {
+          type: 'array',
+          description: 'Optional action triggers for situational recall: each trigger fires before a matching tool call, denies that call once with this entry\'s summary, and lets the same action through on retry. kind=command matches the words of one command segment in order (not a regex); kind=path is a minimal glob (** crosses directories, * within a segment, ? one character) checked on write/edit/apply_patch paths; kind=tool matches a tool name exactly. Built-in shortcut names (git-commit, git-push, npm-publish, memory-write) expand into triggers. Omit to keep the existing triggers unchanged; pass [] to clear them.',
+          items: {
+            oneOf: [
+              { type: 'string', enum: ['git-commit', 'git-push', 'npm-publish', 'memory-write'], description: 'Built-in shortcut name, expanded into a trigger when written.' },
+              {
+                type: 'object',
+                properties: {
+                  kind: { type: 'string', enum: ['command', 'path', 'tool'], description: 'Trigger family. Closed set: anything else is rejected at write time.' },
+                  match: { type: 'string', description: 'Pattern for the chosen kind, 1-120 characters, non-empty. command: words matched in order; path: minimal glob; tool: exact tool name.' },
+                },
+                required: ['kind', 'match'],
+                additionalProperties: false,
+              },
+            ],
+          },
+        },
         supersedes: { type: 'array', items: { type: 'string' }, description: 'Optional ids this entry replaces (core corrections). Superseded entries keep their file untouched but sink to the bottom of recall.' },
         evidenceType: { type: 'string', enum: ['user-explicit', 'verified-stable-fact'], description: 'Required for core: explicit user preference or verified stable fact.' },
         evidence: { type: 'string', description: 'Required for core: concrete user statement or reproducible verification evidence; non-empty, at most 10000 characters.' },

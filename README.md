@@ -21,7 +21,7 @@ Memory Assistant 是一个 DeepSeek Harness 记忆型预设插件。它把记忆
 
 | 工具 | 作用 | 副作用 |
 |---|---|---|
-| `memory_write` | `long-term` / `cache` / `core` 的统一写入口：新增、更新、`confirm`、`action=move`（降级到 cache） | 改正文、catalog、L0 与 zone index；刷新确认期；`core` 条目可带 `always` 标成常驻 |
+| `memory_write` | `long-term` / `cache` / `core` 的统一写入口：新增、更新、`confirm`、`action=move`（降级到 cache） | 改正文、catalog、L0 与 zone index；刷新确认期；条目可带 `situations` 挂动作触发器（`[]` 清空）；`core` 条目可带 `always` 标成常驻 |
 | `memory_search` | 只读检索：按问题在 trigger/aliases 上匹配，返回至多 `maxSearchHits` 条摘要与路径 | 只追加一条 `memory-search` trace；不动计数与确认期 |
 | `memory_handoff` | 请求一次交接：只登记，由下一个模型步注入整理指令 | 不写记忆、不改 `state.json`；编号仍要等最终标记 |
 
@@ -88,6 +88,8 @@ Memory Assistant 是一个 DeepSeek Harness 记忆型预设插件。它把记忆
 | 工具 | `{ kind: 'tool', match: 'plugin_manager' }` | 工具名精确匹配 |
 
 内置快捷名只是糖：`git-commit` / `git-push` / `npm-publish` / `memory-write`（写入时展开成触发器）。
+
+**怎么挂、怎么撤**：`memory_write` 传 `situations`，数组里每一项要么是内置快捷名（字符串），要么是 `{ kind, match }`。**不传就沿用原值**（更新一条记忆不该默默清掉触发器），**传 `[]` 才是清空**。未知 `kind`、空 `match`、不认识的快捷名都在落盘前拒写（`MEMORY_BAD_ARGUMENT`）。参数表里声明了这一项，所以模型知道它存在；未声明的调用同样能被 `store` 收下，但那是没写进说明的运气，不该依赖。
 
 **注入形态**：命中时**拒绝一次**，拒绝文案就是该情境下规则的摘要；同一 agent + 同一条规则 + 同一个动作只拦一次，重试即放行。这不是禁止，是让它在动作之前读一遍。宿主只提供「拒绝」，不提供「放行 + 附注」（`ctx.tools.guard()` can only deny），而 `agent.inject()` 要到下一个模型步才生效——所以「拦一次」是唯一能在**动作执行前**提示的形态。
 
@@ -244,6 +246,11 @@ node --check tooling.js
 ## 变更记录
 
 倒序，最新的在最上面。仓库本身用 git 管理（`git log` 可查），这里留一份给不看 git 的读者。
+
+### 2026-12-08（`memory_write` 声明 `situations` / 0.4.2）
+
+1. **把情境触发器写进参数表**：`situations` 从 0.4.0 起就能写——`store` 侧校验、去重、`[]` 清空一应俱全，但 `memory_write` 的参数表里没声明它。结果模型看不见这个参数，只会按「没有这个入口」处理：**能力在，入口不在说明里**。这一版把 `situations` 声明出来（内置快捷名或 `{kind, match}` 两种形状），README 补「怎么挂、怎么撤」。实测：未声明时传进去其实也能落盘（`store` 收、`catalog` 记、写完立刻拦一次），所以此前那些挂过触发器的条目不是从别的路子进去的——是「能用但没人知道能用」。
+2. **测试**：118 tests / 117 pass / 0 fail / 1 skip。新增「`situations` 原样交给存储：触发器 / 快捷名 / 空数组 / 不传」一条，并把 schema 用例补上快捷名枚举与 `kind` 枚举的断言。
 
 ### 2026-12-06（情境触发器写完即生效 / 0.4.1）
 
