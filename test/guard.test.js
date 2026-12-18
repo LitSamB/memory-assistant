@@ -69,7 +69,7 @@ function fixture(config = {}) {
     inject(message) { calls.inject.push(message) },
   }
   const listeners = new Map()
-  const registrations = []
+  const included = []
   const guards = []
   const leaseState = () => ({
     wake: state.wake,
@@ -123,10 +123,7 @@ function fixture(config = {}) {
     agentPresets: { presetForSession: session => session.header.agentPreset },
     workingDirectory: { get: () => cwd },
     tools: {
-      register(definition, options) {
-        registrations.push({ definition, options })
-        return () => {}
-      },
+      include(registry) { included.push(registry); return () => {} },
       guard(guard) { guards.push(guard); return () => {} },
       get() { return undefined },
     },
@@ -139,12 +136,14 @@ function fixture(config = {}) {
       return () => {}
     },
     get(service) {
-      if (service === 'agents') return { get: id => id === agent.id ? agent : undefined }
+      if (service === 'agents') return { list: () => [agent], get: id => id === agent.id ? agent : undefined }
       return undefined
     },
   }
 
   apply(ctx, { presetId: 'memory-assistant', ...config })
+
+  const toolsFor = target => included.length === 0 ? [] : [...included[0].getAll(target)]
 
   async function preStep({ messages, turn = 1, step = 1, decision } = {}) {
     const payload = {
@@ -168,7 +167,7 @@ function fixture(config = {}) {
     for (const listener of listeners.get(event) ?? []) await listener(...args)
   }
 
-  return { agent, ctx, calls, behavior, registrations, guards, preStep, emit }
+  return { agent, ctx, calls, behavior, toolsFor, guards, preStep, emit }
 }
 
 function scanText(decision) {
@@ -257,9 +256,7 @@ test('扫描异常与 hits=0 明确区分，二者都不阻断 enter', async () 
 
 test('账本读数：写入后计数增加，连续三轮无写入出现提醒', async () => {
   const env = fixture()
-  const tool = env.registrations
-    .map(registration => registration.definition)
-    .find(definition => definition.name === 'memory_write')
+  const tool = env.toolsFor(env.agent).find(definition => definition.name === 'memory_write')
   assert.ok(tool, 'memory_write 工具应已注册')
 
   const first = await env.preStep({ turn: 1 })
@@ -462,49 +459,63 @@ test('fallback 归档收到 maintain status=error 时同样告警且不改写归
   assert.ok(env.calls.warnings.some(message => message.includes('正文 CAS 删除失败')))
 })
 
-test('memory_write 的 when 仅接受 Memory Assistant 顶层会话', async () => {
+test('memory_write 只授予 Memory Assistant 顶层会话（AgentToolRegistry 按会话 set）', async () => {
   const env = fixture()
-  const writeTool = env.registrations.find(registration => registration.definition.name === 'memory_write')
-  assert.ok(writeTool, 'memory_write 工具应已注册')
-  const { definition, options } = writeTool
+  const namesFor = target => env.toolsFor(target).map(definition => definition.name)
+  assert.ok(namesFor(env.agent).includes('memory_write'), 'memory_write 应授予目标会话')
+  const definition = env.toolsFor(env.agent).find(tool => tool.name === 'memory_write')
   assert.equal(definition.name, 'memory_write')
-  assert.equal(await options.when({ agent: env.agent }), true)
   const other = {
     id: 'other',
     session: { id: 'other', header: { agentPreset: 'standard', cwd: resolve('other') } },
   }
-  assert.equal(await options.when({ agent: other }), false)
   const child = {
     id: 'child',
     session: { id: 'child', header: { agentPreset: 'memory-assistant', origin: 'subagent' } },
   }
-  assert.equal(await options.when({ agent: child }), false)
+  assert.equal(namesFor(other).includes('memory_write'), false)
+  assert.equal(namesFor(child).includes('memory_write'), false)
+  await env.emit('agent/created', { agent: other })
+  await env.emit('agent/created', { agent: child })
+  assert.equal(namesFor(other).includes('memory_write'), false)
+  assert.equal(namesFor(child).includes('memory_write'), false)
   await assert.rejects(definition.execute({ action: 'confirm', id: 'x' }, { agent: other }), /仅在 Memory Assistant/)
   await definition.execute({ action: 'confirm', id: 'x' }, { agent: env.agent })
   assert.deepEqual(env.calls.confirm, ['x'])
 })
 
 function handoffTool(env) {
-  const found = env.registrations.find(registration => registration.definition.name === 'memory_handoff')
+  const found = env.toolsFor(env.agent).find(definition => definition.name === 'memory_handoff')
   assert.ok(found, 'memory_handoff 工具应已注册')
-  return found
+  return { definition: found }
 }
 
 test('memory_handoff 与 memory_write 一样只对 Memory Assistant 顶层会话开放', async () => {
   const env = fixture()
-  const { definition, options } = handoffTool(env)
-  assert.equal(await options.when({ agent: env.agent }), true)
+  const { definition } = handoffTool(env)
+  assert.ok(env.toolsFor(env.agent).includes(definition))
   const other = {
     id: 'other',
     session: { id: 'other', header: { agentPreset: 'standard', cwd: resolve('other') } },
   }
-  assert.equal(await options.when({ agent: other }), false)
   const child = {
     id: 'child',
     session: { id: 'child', header: { agentPreset: 'memory-assistant', origin: 'subagent' } },
   }
-  assert.equal(await options.when({ agent: child }), false)
+  assert.equal(env.toolsFor(other).some(tool => tool.name === 'memory_handoff'), false)
+  assert.equal(env.toolsFor(child).some(tool => tool.name === 'memory_handoff'), false)
   await assert.rejects(definition.execute({}, { agent: other }), /仅在 Memory Assistant/)
+})
+
+test('preset 切换时收回或重新授予记忆工具', async () => {
+  const env = fixture()
+  assert.ok(env.toolsFor(env.agent).some(tool => tool.name === 'memory_write'))
+  env.agent.session.header.agentPreset = 'standard'
+  await env.emit('session/event', env.agent.session, { type: 'agent-preset/selected' })
+  assert.equal(env.toolsFor(env.agent).some(tool => tool.name === 'memory_write'), false)
+  env.agent.session.header.agentPreset = 'memory-assistant'
+  await env.emit('session/event', env.agent.session, { type: 'agent-preset/selected' })
+  assert.ok(env.toolsFor(env.agent).some(tool => tool.name === 'memory_write'))
 })
 
 test('主动交接：请求后下一步才注入整理指令，编号只在标记后推进', async () => {
@@ -593,6 +604,6 @@ test('memory_handoff 只有租约 owner 能调用，访客会被拒绝', async (
 
 test('allowForcedHandoff=false 时不注册主动交接工具', () => {
   const env = fixture({ allowForcedHandoff: false })
-  assert.equal(env.registrations.some(registration => registration.definition.name === 'memory_handoff'), false)
-  assert.ok(env.registrations.some(registration => registration.definition.name === 'memory_write'))
+  assert.equal(env.toolsFor(env.agent).some(definition => definition.name === 'memory_handoff'), false)
+  assert.ok(env.toolsFor(env.agent).some(definition => definition.name === 'memory_write'))
 })

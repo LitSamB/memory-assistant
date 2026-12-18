@@ -6,7 +6,7 @@
 #   3. memory-store：dsh-memory-assistant/store（store.js，扫描/受管写入/索引/trace/cache 维护）。
 #   4. memory-guard：dsh-memory-assistant/guard（guard.js，挂 pre-step / session:event 的策略层）。
 #
-# 说明（依据 0.2.2-rc.5 源码核对）：
+# 说明（依据 0.3.0-rc.3 源码核对）：
 # - patch 文件是 loader patch 列表：- insert: [EntryOptions...] 或按 id 覆盖/禁用；
 #   !!js 表达式合法（@deepseek-ai/dsh-app-boot src/index.ts:591-609 用 include 的
 #   entryListSchema 解析；@deepseek-ai/cordis-plugin-include src/patch.ts:47-109 应用）。
@@ -137,8 +137,10 @@
               searchTimeoutMs: 60000
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
-          - id: tool-office
-            name: '@deepseek-ai/dsh-tool-office'
+          # 0.3.0：dsh-tool-office 已改名为 dsh-tool-document（office_* → document_* 工具），
+          # 见升级指南 v0.2.3-alpha.2「office-tools-renamed-document」。
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
           - id: tool-plugin-manager
             name: '@deepseek-ai/dsh-plugin-manager/tools'
             disabled: !!js "!ctx.get('profileContext')"

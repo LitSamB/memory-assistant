@@ -122,6 +122,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { buildRecallPresentation, normalizeRecallText } from './recall.js'
 import { canonicalToolPath, createHandoffTool, createMemorySearchTool, createMemoryWriteTool, installManagedWriteGuard } from './tooling.js'
 
@@ -129,7 +130,7 @@ import { canonicalToolPath, createHandoffTool, createMemorySearchTool, createMem
 export const name = 'memory-guard'
 
 /** 守卫要求注入的宿主服务；llm 用来与压缩同源解析 reserved，agentPresets 用来判定会话实际 preset。 */
-export const inject = ['memoryKeeper', 'memoryStore', 'tokenMeter', 'tools', 'fs', 'llm', 'agentPresets', 'workingDirectory']
+export const inject = ['memoryKeeper', 'memoryStore', 'tokenMeter', 'tools', 'fs', 'llm', 'agentPresets', 'workingDirectory', 'agents']
 
 /** 一次性交接指令的标记。 */
 const HANDOFF_MARKER = '[[MEMORY-HANDOFF]]'
@@ -1021,7 +1022,26 @@ export function apply(ctx, config) {
   const states = new WeakMap()
   const isEligible = agent => isHandoffSession(ctx, agent, options)
 
-  // 一个受控写入口；when 同时限制 schema 展示与实际分派。
+  // DSH 0.3.0 起 ctx.tools.register(tool, { when }) 已移除（升级指南
+  // v0.2.3-alpha.2「工具执行器改为根注册表」）。改用 AgentToolRegistry：
+  // 工具先登记进自己的注册表，再 include 进 ctx.tools；按会话 set() 授予，
+  // 仍然只有 Memory Assistant 顶层会话能看到并调用这些工具。
+  const memoryTools = new AgentToolRegistry()
+  const memoryToolNames = ['memory_write', 'memory_search']
+  const offerMemoryTools = (agent) => {
+    if (!isRecord(agent)) return
+    try {
+      memoryTools.set(agent, isEligible(agent) ? memoryToolNames : [])
+    } catch (error) {
+      try {
+        ctx.logger?.warn?.(`[memory-guard] session ${String(agent.id)}: 同步记忆工具可见性失败：${String(error)}`)
+      } catch {
+        // 日志失败不能影响会话。
+      }
+    }
+  }
+
+  // 一个受控写入口；set() 同时限制 schema 展示与实际分派。
   // 成功后推进本会话的记账读数（写入次数与最近写入轮次），供每回合扫描状态行使用。
   const onMemoryWrite = (agent) => {
     const state = states.get(agent)
@@ -1029,13 +1049,9 @@ export function apply(ctx, config) {
     state.writesThisWake += 1
     state.lastWriteTurn = state.turn
   }
-  ctx.effect(() => ctx.tools.register(createMemoryWriteTool(ctx, isEligible, { onWrite: onMemoryWrite }), {
-    when: ({ agent }) => isEligible(agent),
-  }), 'memory-assistant: memory_write')
+  ctx.effect(() => memoryTools.register(createMemoryWriteTool(ctx, isEligible, { onWrite: onMemoryWrite })), 'memory-assistant: memory_write')
   // 只读检索：模型可以在回答前按问题主动查一次，不依赖每回合的自动扫描。
-  ctx.effect(() => ctx.tools.register(createMemorySearchTool(ctx, isEligible), {
-    when: ({ agent }) => isEligible(agent),
-  }), 'memory-assistant: memory_search')
+  ctx.effect(() => memoryTools.register(createMemorySearchTool(ctx, isEligible)), 'memory-assistant: memory_search')
   ctx.effect(() => installManagedWriteGuard(ctx, isEligible), 'memory-assistant: managed-write-guard')
 
   /**
@@ -1071,16 +1087,35 @@ export function apply(ctx, config) {
     }
   }
   if (options.allowForcedHandoff) {
-    ctx.effect(() => ctx.tools.register(createHandoffTool(isEligible, { onRequest: requestHandoff }), {
-      when: ({ agent }) => isEligible(agent),
-    }), 'memory-assistant: memory_handoff')
+    ctx.effect(() => memoryTools.register(createHandoffTool(isEligible, { onRequest: requestHandoff })), 'memory-assistant: memory_handoff')
+    memoryToolNames.push('memory_handoff')
   }
+
+  // 注册完成后再 include：若有重名，会让本插件在加载时失败（与 plan-mode 同一写法）。
+  ctx.effect(() => ctx.tools.include(memoryTools), 'memory-assistant: memory tools')
+  const agentsService = ctx.get('agents')
+  if (isRecord(agentsService) && typeof agentsService.list === 'function') {
+    for (const agent of agentsService.list()) offerMemoryTools(agent)
+  }
+  ctx.on('agent/created', (payload) => {
+    offerMemoryTools(isRecord(payload) ? payload.agent : undefined)
+  })
+  // 空白会话换 preset 时不产生 agent/created：跟着 preset 选择事件授予或收回。
+  ctx.on('session/event', (session, event) => {
+    if (!isRecord(event) || event.type !== 'agent-preset/selected') return
+    const registry = ctx.get('agents')
+    if (!isRecord(registry) || typeof registry.get !== 'function') return
+    const agent = registry.get(isRecord(session) ? session.id : undefined)
+    if (isRecord(agent)) offerMemoryTools(agent)
+  })
 
   // ---------------------------------------------------------------------
   // 1) 步骤前：真实用户回合扫描 + 租约 + 触发点 + 兜底 + 一次性交接指令
   // ---------------------------------------------------------------------
   ctx.on('agent/pre-step', async (payload, next) => {
     const agent = isRecord(payload) ? payload.agent : undefined
+    // 每步再对齐一次可见性：预选的 preset 可能刚在本次请求装配前才落定。
+    offerMemoryTools(agent)
     if (!isEligible(agent)) return next()
 
     const state = stateOf(states, agent)

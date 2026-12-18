@@ -154,7 +154,7 @@ retention = 1                         if age <= protectedAge
 4. 在正常工作区中开始对话。首次回复前会静默读取 `state.json` 与 `short-term.md`；之后扫描与维护由插件执行。
 5. 出现交接指令后，让模型完成 `short-term.md` 和必要的受管记忆更新；随后按提示交接或新建会话。
 
-本包声明 `@deepseek-ai/cordis@4.1.0` 运行时依赖。本地目录开发安装前，在该目录执行 `pnpm install --ignore-scripts`，再用插件管理器安装目录。发布流程见 [PUBLISH.md](PUBLISH.md)。
+本包要求 DSH `^0.3.0-rc.3`（`engines.dsh`），运行时使用宿主自带的 `@deepseek-ai/cordis` 与 `@deepseek-ai/dsh-tools`。本地目录开发安装前，在该目录执行 `pnpm install --ignore-scripts`，再用插件管理器安装目录。发布流程见 [PUBLISH.md](PUBLISH.md)。
 
 ## 配置
 
@@ -239,13 +239,20 @@ node --check tooling.js
 - 情境召回：三类触发器各拦一次、同一动作第二次放行、`echo "npm publish"` 之类子串不误伤、自定义命令（`pnpm publish`）与路径 glob 能命中、未知 `kind`/空 `match`/不认识的快捷名拒写、不传 `situations` 沿用旧值。
 - 守卫与依赖边界：Windows 大小写路径守卫、`opened/cited` 不确认、扫描与维护不发起额外 LLM 请求。
 
-当前 Windows 开发验证结果为 **116 tests / 115 pass / 0 fail / 1 skip**；跳过项是仅在 POSIX 执行的大小写敏感专项。
+当前 Windows 开发验证结果为 **119 tests / 118 pass / 0 fail / 1 skip**；跳过项是仅在 POSIX 执行的大小写敏感专项。
 
 真实客户端：在隔离工作区跑过两轮 smoke（扫描先于用户消息、`memory_write` 成功、通用 `write` 被守卫拒绝、第四轮命中与呈现 id 一致、wake 不动、原工作区文件哈希未变）；归档链路在发布版上真实跑通两次（`lastArchive.by` 均为上一会话）。未覆盖的是高压力归档、steering/取消/底层重试、标记与 `session_handoff` 同消息，以及 `fallbackNotice` 的真实触发。
 
 ## 变更记录
 
 倒序，最新的在最上面。仓库本身用 git 管理（`git log` 可查），这里留一份给不看 git 的读者。
+
+### 2026-12-17（DSH 0.3.0-rc.3 兼容 / 0.4.3）
+
+1. **兼容声明**：`engines.dsh` 从 `>=0.2.2-rc.5 <0.3.0-0` 改为 `^0.3.0-rc.3`；新增 `@deepseek-ai/dsh-tools@^0.3.0-rc.3` 依赖声明，本地 dev 的 `@deepseek-ai/cordis` 升到 4.2.1 与宿主一致。
+2. **工具注册迁移**：0.3.0 移除了 `ctx.tools.register(tool, { when })`（升级指南 v0.2.3-alpha.2「工具执行器改为根注册表」）。改用 `AgentToolRegistry`：三个记忆工具先登记进自己的注册表，`ctx.tools.include()` 之后再按会话 `set()`；并在 `agent/created`、`agent-preset/selected` 与每步 pre-step 对齐可见性——仍然只有 Memory Assistant 顶层会话能看到 `memory_write` / `memory_search` / `memory_handoff`，切走 preset 会收回。
+3. **preset 行改名**：`@deepseek-ai/dsh-tool-office` 已改为 `@deepseek-ai/dsh-tool-document`（`office_*` → `document_*`），`cordis.patch.yml` 的 preset 行同步更新。
+4. **测试**：119 tests / 118 pass / 0 fail / 1 skip。新增「preset 切换时收回或重新授予记忆工具」用例，其余台账/归档/守卫用例保持不变。
 
 ### 2026-12-08（`memory_write` 声明 `situations` / 0.4.2）
 
